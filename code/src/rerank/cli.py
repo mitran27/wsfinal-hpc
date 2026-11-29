@@ -6,6 +6,9 @@ Typical order:
     rerank retrieve all               top-100 BM25 candidates per split
     rerank groups                     sampled training groups
     rerank fullpool                   training pools over the full 8.8M collection (train500)
+    rerank insertpos                  positives BM25 missed, with their exact BM25 score
+    rerank teacher bench | score      cross-encoder ensemble teacher (A100)
+    rerank gate val --base A1 A2 --new B1 B2      promotion gate (qid-clustered bootstrap)
     rerank encode train val calib dev dl19 dl20
     rerank train candidate            (and pointwise, ffn_control)
     rerank finetune candidate         LoRA backbone + head, end to end
@@ -189,6 +192,55 @@ def cmd_stability(cfg, args):
             "depth": depth_test(model, store, spec.qrels(), spec.threshold, device)})
 
 
+def cmd_insertpos(cfg, args):
+    from rerank.data import fullpool
+    _print(fullpool.insert_positives(cfg))
+
+
+def cmd_teacher(cfg, args):
+    from rerank.train import teacher
+    if args.action == "bench":
+        _print(teacher.bench(cfg, args.pairs))
+    else:
+        i, n = (int(x) for x in args.shard.split("/"))
+        _print(teacher.score(cfg, args.split, args.depth, (i, n), limit=args.limit))
+
+
+def cmd_gate(cfg, args):
+    """Promotion gate on one split: the new recipe must gain ≥ min_gain on average, beat the base on every seed,
+    and have a paired-bootstrap 95% lower bound above 0. Seeds are averaged per query first, then queries are
+    resampled, so two seeds of one query never count as two independent observations."""
+    import numpy as np
+
+    from rerank.data import io
+    from rerank.data.splits import split_spec
+    from rerank.eval import metrics
+
+    if len(args.base) != len(args.new):
+        raise SystemExit("give the same number of base and new runs, paired by seed")
+    spec = split_spec(cfg, args.split)
+    qrels = spec.qrels()
+    per = {r: metrics.per_query(io.read_run(r), qrels, spec.threshold) for r in args.base + args.new}
+    qids = sorted(set.intersection(*(set(v) for v in per.values())))
+    val = lambda r, q: per[r][q][args.metric]
+    seed_base = [float(np.mean([val(r, q) for q in qids])) for r in args.base]
+    seed_new = [float(np.mean([val(r, q) for q in qids])) for r in args.new]
+    a = {q: float(np.mean([val(r, q) for r in args.base])) for q in qids}
+    b = {q: float(np.mean([val(r, q) for r in args.new])) for q in qids}
+    boot = metrics.paired_bootstrap(a, b)
+    checks = {"gain_at_least_min": boot["mean_diff"] >= args.min_gain,
+              "every_seed_improves": all(n > o for o, n in zip(seed_base, seed_new)),
+              "ci_low_above_zero": boot["ci_low"] > 0}
+    result = {"split": args.split, "metric": args.metric, "queries": len(qids),
+              "base": [str(r) for r in args.base], "new": [str(r) for r in args.new],
+              "per_seed_base": seed_base, "per_seed_new": seed_new, "bootstrap_qid_clustered": boot,
+              "checks": checks, "promote": all(checks.values())}
+    out = cfg.results_dir / f"gate.{args.split}.{args.new[0].name.split('-live')[0]}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=2))
+    _print(result)
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="rerank", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -204,6 +256,21 @@ def main(argv=None) -> None:
     s = sub.add_parser("fullpool", help="BM25 training pools over the full 8.8M collection (train500)")
     s.add_argument("--workers", type=int, default=8); s.add_argument("--limit", type=int)
     s.set_defaults(fn=cmd_fullpool)
+    s = sub.add_parser("insertpos", help="train500 positives BM25 missed, with their exact BM25 score")
+    s.set_defaults(fn=cmd_insertpos)
+    s = sub.add_parser("teacher", help="cross-encoder ensemble teacher: throughput test or scoring")
+    s.add_argument("action", choices=("bench", "score"))
+    s.add_argument("split", nargs="?", default="train500")
+    s.add_argument("--pairs", type=int, default=20_000, help="bench: pairs per model")
+    s.add_argument("--depth", type=int, default=100, help="score: BM25 depth per query (plus positives)")
+    s.add_argument("--shard", default="0/1", help="score: i/n, this job's share of the queries")
+    s.add_argument("--limit", type=int, help="score: only the first N queries of the shard (smoke tests)")
+    s.set_defaults(fn=cmd_teacher)
+    s = sub.add_parser("gate", help="promotion gate: qid-clustered paired bootstrap over seed-averaged runs")
+    s.add_argument("split"); s.add_argument("--base", nargs="+", type=Path, required=True)
+    s.add_argument("--new", nargs="+", type=Path, required=True)
+    s.add_argument("--metric", default="mrr@10"); s.add_argument("--min-gain", type=float, default=0.005)
+    s.set_defaults(fn=cmd_gate)
     s = sub.add_parser("encode"); s.add_argument("splits", **splits_arg)
     s.add_argument("--limit", type=int, help="encode only the first N queries (smoke tests)")
     s.set_defaults(fn=cmd_encode)

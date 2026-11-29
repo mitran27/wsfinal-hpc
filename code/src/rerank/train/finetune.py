@@ -7,7 +7,16 @@ adapted backbone, and scores the group with the chosen head. With the
 candidate head, attention runs across the group in the same forward pass, so
 the backbone learns representations that are useful in context.
 
-    loss = listwise softmax CE over the group + bce_weight * per-passage BCE
+    loss = listwise softmax CE over the group + bce_weight * per-passage BCE (+ set_weight * [SET] BCE)
+
+Empty pools for the [SET] head are *added* to the batch (an extra negatives-only group for a share
+`empty_rate` of the step's queries), so every query keeps its ranking group. With
+`empty_teacher_filter`, passages the teacher ensemble finds likely relevant are kept out of empty pools,
+since MS MARCO leaves most relevant passages unjudged.
+
+A resume checkpoint (`resume.pt`: adapter, head, optimizer, schedule, sampler and RNG states, best so
+far) is written every `ckpt_every` steps; a job stopped by its time limit continues from it when it is
+submitted again, and the file is removed when training ends.
 
 The listwise term is what fine-tuned cross-encoder rerankers are usually
 trained with; BCE keeps the sigmoid output a per-passage probability.
@@ -38,8 +47,8 @@ from rerank.data.splits import split_spec
 from rerank.eval import metrics
 from rerank.models.backbone import PairEncoder, load_backbone, pick_device, pick_dtype
 from rerank.models.head import Reranker
-from rerank.models.lora import add_lora, lora_state_dict
-from rerank.train import losses
+from rerank.models.lora import add_lora, load_lora, lora_state_dict
+from rerank.train import losses, teacher
 from rerank.train.trainer import seed_everything
 
 
@@ -93,6 +102,15 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
 
     train_spec, val_spec = split_spec(cfg, "train"), split_spec(cfg, "val")
     train_cands = io.read_candidates(cfg.candidates_dir / f"{f.train_split}.tsv")
+    inserted = 0
+    if f.insert_positives:
+        for q, cs in io.read_candidates(cfg.candidates_dir / f"{f.train_split}.inserted.tsv").items():
+            pool = train_cands.get(q, [])
+            if not any(c.grade >= train_spec.threshold for c in pool):
+                train_cands[q] = pool + cs
+                inserted += 1
+    likely = (teacher.likely_relevant(cfg, f.train_split, f.empty_teacher_max)
+              if f.empty_teacher_filter and head_uses_set(variant, cfg) else {})
     train_qids = [q for q, cs in train_cands.items() if any(c.grade >= train_spec.threshold for c in cs)]
     if max_train_queries is not None:
         train_qids = train_qids[:max_train_queries]
@@ -117,16 +135,34 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
     out_dir = out_dir or cfg.models_dir / f"ft-{variant}-s{seed}"
     tag = out_dir.name
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[{tag}] {len(train_qids):,} training queries with a retrieved positive; "
+    print(f"[{tag}] {len(train_qids):,} training queries with a positive ({inserted:,} inserted); "
           f"{sum(p.numel() for p in lora_params) / 1e6:.1f}M LoRA + "
           f"{sum(p.numel() for p in head.parameters()) / 1e6:.2f}M head parameters", flush=True)
 
     best = {"mrr@10": -math.inf}
     best_head = best_lora = None
     order: list[str] = []
-    start = time.time()
-    with open(out_dir / "log.jsonl", "w") as log:
-        for step in range(1, steps + 1):
+    first, elapsed0 = 1, 0.0
+    resume = out_dir / "resume.pt"
+    if resume.exists():
+        st = torch.load(resume, map_location="cpu", weights_only=False)
+        load_lora(encoder.model, st["lora"])
+        head.load_state_dict(st["head"])
+        opt.load_state_dict(st["opt"])
+        sched.load_state_dict(st["sched"])
+        order, best, best_head, best_lora = st["order"], st["best"], st["best_head"], st["best_lora"]
+        rng.setstate(st["rng"])
+        np.random.set_state(st["np_rng"])
+        torch.set_rng_state(st["torch_rng"])
+        if torch.cuda.is_available() and st.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state_all(st["cuda_rng"])
+        first, elapsed0 = st["step"] + 1, st["elapsed"]
+        lines = (out_dir / "log.jsonl").read_text().splitlines() if (out_dir / "log.jsonl").exists() else []
+        (out_dir / "log.jsonl").write_text("".join(l + "\n" for l in lines if json.loads(l)["step"] <= st["step"]))
+        print(f"[{tag}] resumed after step {st['step']}", flush=True)
+    start = time.time() - elapsed0
+    with open(out_dir / "log.jsonl", "a" if first > 1 else "w") as log:
+        for step in range(first, steps + 1):
             encoder.model.train()
             head.train()
             if len(order) < f.queries_per_step:
@@ -136,12 +172,18 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
             qids, order = order[: f.queries_per_step], order[f.queries_per_step:]
             groups = [sample_group(train_cands[q], f.group_size, f.negative_depth, rng, train_spec.threshold)
                       for q in qids]
+            owners = list(qids)
             if head.use_set and f.empty_rate > 0:
-                # Constructed empty pools for the set head: drop the judged positives before encoding.
-                groups = [[c for c in g if c.grade < train_spec.threshold] or g
-                          if rng.random() < f.empty_rate else g for g in groups]
+                # Extra empty pools for the set head, added to the batch: each query keeps its ranking group.
+                for q in qids:
+                    if rng.random() < f.empty_rate:
+                        e = empty_group(train_cands[q], f.group_size, f.negative_depth, rng,
+                                        train_spec.threshold, likely.get(q, set()))
+                        if e:
+                            groups.append(e)
+                            owners.append(q)
             width = max(len(g) for g in groups)
-            qs = [queries[q] for q, g in zip(qids, groups) for _ in g]
+            qs = [queries[q] for q, g in zip(owners, groups) for _ in g]
             ps = [passages[c.pid] for g in groups for c in g]
             pooled = encoder.pooled(qs, ps)
 
@@ -185,6 +227,14 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
                     best_lora = lora_state_dict(encoder.model)
             log.write(json.dumps(record) + "\n")
             log.flush()
+            if step % f.ckpt_every == 0 and step < steps:
+                tmp = resume.with_suffix(".tmp")
+                torch.save({"step": step, "elapsed": time.time() - start, "lora": lora_state_dict(encoder.model),
+                            "head": head.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                            "order": order, "best": best, "best_head": best_head, "best_lora": best_lora,
+                            "rng": rng.getstate(), "np_rng": np.random.get_state(), "torch_rng": torch.get_rng_state(),
+                            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}, tmp)
+                tmp.replace(resume)
 
     torch.save({"state": best_lora, "rank": f.lora_rank, "alpha": f.lora_alpha}, out_dir / "adapter.pt")
     path = out_dir / "best.pt"
@@ -195,4 +245,18 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
         "val": best,
     }, path)
     (out_dir / "best.json").write_text(json.dumps(best, indent=2))
+    resume.unlink(missing_ok=True)
     return path
+
+
+def head_uses_set(variant: str, cfg: Config) -> bool:
+    return variant == "candidate" and bool(getattr(cfg.model, "set_token", False)) and cfg.finetune.empty_rate > 0
+
+
+def empty_group(cands: list[io.Candidate], size: int, negative_depth: int, rng: random.Random, threshold: int,
+                likely: set[str]) -> list[io.Candidate] | None:
+    """A pool with no judged positive and (with the teacher filter) no passage the teacher finds likely relevant."""
+    pool = [c for c in cands if c.grade < threshold and c.rank <= negative_depth and c.pid not in likely]
+    if not pool:
+        return None
+    return sorted(rng.sample(pool, min(size, len(pool))), key=lambda c: c.rank)

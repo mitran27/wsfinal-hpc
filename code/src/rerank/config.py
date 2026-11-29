@@ -114,7 +114,11 @@ class FinetuneConfig:
     warmup_steps: int = 100
     bce_weight: float = 0.5         # listwise CE drives ranking; BCE keeps per-passage probabilities
     set_weight: float = 0.5         # [SET] head BCE (when the model has one)
-    empty_rate: float = 0.15        # share of groups whose judged positives are dropped to make empty pools
+    empty_rate: float = 0.15        # per query, chance of adding an extra empty pool (no judged positive) to the batch
+    empty_teacher_filter: bool = False   # keep passages the teacher ensemble finds likely relevant out of empty pools
+    empty_teacher_max: float = 0.5  # ... "likely relevant" = mean teacher sigmoid ≥ this
+    insert_positives: bool = False  # add <train_split>.inserted.tsv: positives BM25 missed, with their exact BM25 score
+    ckpt_every: int = 500           # steps between resume checkpoints (a stopped job continues when resubmitted)
     eval_every: int = 250
     eval_queries: int = 200         # validation queries scored at each evaluation
     eval_depth: int = 100

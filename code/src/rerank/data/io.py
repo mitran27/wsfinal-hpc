@@ -126,6 +126,8 @@ def read_run(path: Path) -> dict[str, list[tuple[str, float]]]:
     results: dict[str, list[tuple[str, float]]] = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
-            qid, _, pid, _, score, _ = line.split()
+            # Parse from both ends: some ids (FreshStack godot file paths) contain spaces.
+            parts = line.rstrip("\n").split(" ")
+            qid, pid, score = parts[0], " ".join(parts[2:-3]), parts[-2]
             results.setdefault(qid, []).append((pid, float(score)))
     return results

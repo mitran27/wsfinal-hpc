@@ -10,7 +10,7 @@ present; otherwise report raw probabilities with their judgment coverage.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +24,7 @@ class PlattCalibrator:
     b: float = 0.0
     n: int = 0
     positives: int = 0
+    grade_offsets: dict = field(default_factory=dict)   # grade k -> δₖ: P(g ≥ k) = σ(a·z + b − δₖ); empty = not anchored
 
     @classmethod
     def fit(cls, logits: np.ndarray, labels: np.ndarray, min_per_class: int = 10) -> "PlattCalibrator":
@@ -50,6 +51,11 @@ class PlattCalibrator:
     def apply(self, logits: np.ndarray) -> np.ndarray:
         return 1.0 / (1.0 + np.exp(-(self.a * np.asarray(logits) + self.b)))
 
+    def grade_probs(self, logits: np.ndarray) -> dict[int, np.ndarray]:
+        """P(g ≥ k) for every anchored grade, plus the fitted one (offset 0)."""
+        u = self.a * np.asarray(logits) + self.b
+        return {int(k): 1.0 / (1.0 + np.exp(-(u - d))) for k, d in ({"2": 0.0} | self.grade_offsets).items()}
+
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(vars(self), indent=2))
@@ -70,3 +76,26 @@ def read_scores(path: Path, threshold: int) -> tuple[np.ndarray, np.ndarray]:
                 z.append(float(logit))
                 y.append(float(int(grade) >= threshold))
     return np.asarray(z), np.asarray(y)
+
+
+def anchor_grades(cal: PlattCalibrator, logits: np.ndarray, shares: dict[int, float], fitted: int = 2) -> dict:
+    """Anchor the ordinal thresholds that binary labels cannot identify.
+
+    MS MARCO labels say only "relevant or not", so training identifies one threshold (grade `fitted`);
+    the others are fixed offsets that receive no gradient. Here each other grade k gets the offset δₖ for which
+    the mean P(g ≥ k) over a reference pool equals a target share of passages with grade ≥ k. The shares must
+    come from outside the reported sets: teacher-score quantiles or DL21's grade distribution, never DL19/DL20.
+    Offsets are monotone in the shares, so P(g ≥ 1) ≥ P(g ≥ 2) ≥ P(g ≥ 3) holds when the shares are ordered."""
+    u = cal.a * np.asarray(logits, dtype=np.float64) + cal.b
+    base = float(np.mean(1 / (1 + np.exp(-u))))
+    out = {}
+    for k, share in sorted(shares.items()):
+        if (k < fitted and share < base) or (k > fitted and share > base):
+            raise ValueError(f"share for grade ≥ {k} ({share}) is out of order with grade ≥ {fitted} ({base:.4f})")
+        lo, hi = -30.0, 30.0
+        for _ in range(100):                               # mean σ(u − δ) falls as δ grows
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if np.mean(1 / (1 + np.exp(-(u - mid)))) > share else (lo, mid)
+        out[str(k)] = (lo + hi) / 2
+    cal.grade_offsets = out
+    return {"fitted_grade_share": base, "offsets": out}

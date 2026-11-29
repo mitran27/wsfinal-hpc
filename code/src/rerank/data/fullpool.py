@@ -156,6 +156,22 @@ class ImpactIndex:
         self.fallbacks += 1
         return self.full_search(query, k)
 
+    def score_pid(self, query: str, pid: str) -> float:
+        """Exact BM25 of one passage, summed in float32 in query-term order exactly as `search` does."""
+        row = int(pid)                                   # the collection lists pids 0..N-1 in order (checked)
+        if row >= len(self.pids) or self.pids[row] != pid:
+            raise KeyError(f"pid {pid} is not at row {row}")
+        s = np.float32(0)
+        for term in dict.fromkeys(tokenize(query)):
+            tid = self.vocab.get(term)
+            if tid is None:
+                continue
+            lo, hi = self.indptr[tid], self.indptr[tid + 1]
+            j = int(np.searchsorted(self.indices[lo:hi], row))
+            if j < hi - lo and self.indices[lo + j] == row:
+                s = np.float32(s + self.impact[lo + j])
+        return float(s)
+
     def full_search(self, query: str, k: int) -> list[tuple[str, float]]:
         scores = np.zeros(len(self.pids), dtype=np.float32)
         hit = False
@@ -209,5 +225,46 @@ def retrieve_full(cfg: Config, workers: int, limit: int | None = None) -> dict:
     tmp.rename(out)
     stats = {"queries": len(items), "with_positive_in_top": with_pos,
              "ms_per_query_per_worker": round(1000 * (time.time() - start) * workers / max(len(items), 1), 1)}
+    out.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2))
+    return stats
+
+
+def insert_positives(cfg: Config) -> dict:
+    """Judged positives of the train500 queries whose BM25 top 100 missed them, with their exact BM25 score.
+
+    Written as candidates ranked after the pool (rank 101, 102, ...) so they are never drawn as negatives.
+    The exact score matters for the BM25 feature: a positive inserted from outside the top 100 always has
+    the lowest BM25 score of its group, so groups holding one also get dense negatives from outside the
+    top 100 (see findings.md §22, audit point 4)."""
+    start = time.time()
+    found: set[str] = set()
+    pooled: set[str] = set()
+    with open(cfg.candidates_dir / "train500.tsv", encoding="utf-8") as f:   # streamed: the file is 1.5 GB
+        next(f)
+        for line in f:
+            q, _, _, _, grade = line.rstrip("\n").split("\t")
+            pooled.add(q)
+            if int(grade) >= 1:
+                found.add(q)
+    qids = io.read_qids(cfg.splits_dir / "train500.qids")
+    missing = [q for q in qids if q not in found]
+    text = io.load_queries(cfg.data.queries_train, set(missing))
+    qrels = io.load_qrels(cfg.data.qrels_train)
+    index = ImpactIndex(cfg.work / "index_full", cfg.retrieval.k1, cfg.retrieval.b)
+    out = cfg.candidates_dir / "train500.inserted.tsv"
+    tmp = out.with_suffix(".tmp")
+    rows = zero = 0
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(io.CANDIDATE_HEADER + "\n")
+        for q in missing:
+            positives = sorted((p for p, g in qrels.get(q, {}).items() if g >= 1), key=int)
+            for r, p in enumerate(positives, start=101):
+                bm25 = index.score_pid(text[q], p)
+                zero += bm25 == 0
+                f.write(f"{q}\t{p}\t{r}\t{bm25:.6f}\t{qrels[q][p]}\n")
+                rows += 1
+    tmp.rename(out)
+    stats = {"queries_without_positive_in_top100": len(missing), "with_empty_pool": len(set(missing) - pooled),
+             "inserted_positives": rows, "with_bm25_zero": int(zero), "seconds": round(time.time() - start, 1)}
     out.with_suffix(".stats.json").write_text(json.dumps(stats, indent=2))
     return stats

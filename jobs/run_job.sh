@@ -21,13 +21,24 @@ if [[ "$sets" == *train500* ]]; then
   [ "$(wc -l < $W/data/msmarco/collection.tsv)" = 8841823 ] || { echo "full collection incomplete"; exit 4; }
 fi
 M=$W/work/models/$TAG; O=$W/out/$TAG; mkdir -p $M $O; LOG=$O/train.log; start=$(date +%s)
-echo "TAG=$TAG variant=$variant seed=$seed sets=[$A100 $sets] splits=[$splits] start $(date)" | tee $LOG
+# EVAL_ONLY=1 (jobs/eval_only.sh): reuse the trained $M/best.pt, evaluate $EVAL_SPLITS, keep the training log.
+if [ "${EVAL_ONLY:-0}" = 1 ]; then
+  [ -s $M/best.pt ] || { echo "EVAL_ONLY: no $M/best.pt to evaluate"; exit 5; }
+  splits=${EVAL_SPLITS:-$splits}
+  echo "EVAL_ONLY TAG=$TAG sets=[$A100 $sets] splits=[$splits] start $(date), reusing $M/best.pt" | tee -a $LOG
+else
+  echo "TAG=$TAG variant=$variant seed=$seed sets=[$A100 $sets] splits=[$splits] start $(date)" | tee $LOG
+fi
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | tee -a $LOG
 # Never train on the CPU by accident: stop at once if this torch build cannot use the GPU.
 py -c 'import torch; ok = torch.cuda.is_available(); print("torch", torch.__version__, "cuda build", torch.version.cuda, "GPU visible:", ok); raise SystemExit(0 if ok else 3)' 2>&1 | tee -a $LOG
 [ ${PIPESTATUS[0]} = 0 ] || { echo "STOPPED: torch cannot see the GPU (driver/CUDA mismatch); no training was run" | tee -a $LOG; exit 3; }
-rerank $ARGS finetune $variant --seed $seed --tag $TAG $EXTRA 2>&1 | grep -v -i "warn" | tee -a $LOG
-RC=${PIPESTATUS[0]}
+if [ "${EVAL_ONLY:-0}" = 1 ]; then
+  RC=0
+else
+  rerank $ARGS finetune $variant --seed $seed --tag $TAG $EXTRA 2>&1 | grep -v -i "warn" | tee -a $LOG
+  RC=${PIPESTATUS[0]}
+fi
 if [ $RC = 0 ]; then
   rerank $ARGS live $M/best.pt $splits $LIMIT 2>&1 | grep -v -i "warn" | tee -a $LOG
   RC=${PIPESTATUS[0]}
