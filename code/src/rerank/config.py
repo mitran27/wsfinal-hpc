@@ -118,6 +118,11 @@ class FinetuneConfig:
     empty_teacher_filter: bool = False   # keep passages the teacher ensemble finds likely relevant out of empty pools
     empty_teacher_max: float = 0.5  # ... "likely relevant" = mean teacher sigmoid ≥ this
     insert_positives: bool = False  # add <train_split>.inserted.tsv: positives BM25 missed, with their exact BM25 score
+    dense_negatives: bool = False   # mix in negatives from <train_split>.dense.tsv (bi-encoder top-K, `rerank densemine`)
+    dense_share: float = 0.5        # ... share of each group's negatives taken from the dense list
+    dense_skip: int = 5             # ... dense ranks 1..skip are never negatives (most likely unjudged positives)
+    full_ft: bool = False           # train every backbone weight (fp32 master weights, bf16 autocast) instead of LoRA
+    lr_backbone: float = 2e-5       # ... learning rate of the backbone under full fine-tuning
     ckpt_every: int = 500           # steps between resume checkpoints (a stopped job continues when resubmitted)
     eval_every: int = 250
     eval_queries: int = 200         # validation queries scored at each evaluation

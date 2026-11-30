@@ -33,6 +33,14 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | 
 # Never train on the CPU by accident: stop at once if this torch build cannot use the GPU.
 py -c 'import torch; ok = torch.cuda.is_available(); print("torch", torch.__version__, "cuda build", torch.version.cuda, "GPU visible:", ok); raise SystemExit(0 if ok else 3)' 2>&1 | tee -a $LOG
 [ ${PIPESTATUS[0]} = 0 ] || { echo "STOPPED: torch cannot see the GPU (driver/CUDA mismatch); no training was run" | tee -a $LOG; exit 3; }
+# Dense hard negatives (Phase 2a): mine them once per training split; the first job holds the lock, the rest wait.
+if [[ "${EVAL_ONLY:-0}" != 1 && "$sets" == *finetune.dense_negatives=true* ]]; then
+  TS=$(grep -oE 'finetune.train_split=[^ ]+' <<< "$sets" | cut -d= -f2)
+  ( flock 9
+    [ -s $W/work/candidates/$TS.dense.tsv ] || rerank $ARGS densemine $TS 2>&1 | grep -v -i "warn" | tee -a $LOG
+  ) 9>$W/work/candidates/.densemine.lock
+  [ -s $W/work/candidates/$TS.dense.tsv ] || { echo "STOPPED: dense mining produced no $TS.dense.tsv" | tee -a $LOG; exit 6; }
+fi
 if [ "${EVAL_ONLY:-0}" = 1 ]; then
   RC=0
 else

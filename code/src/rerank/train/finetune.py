@@ -89,9 +89,16 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
         dtype = pick_dtype(bb.dtype, device)
         if dtype == torch.float16:
             dtype = torch.bfloat16      # fp16 training without loss scaling is fragile
+        if f.full_ft:
+            dtype = torch.float32       # full fine-tuning keeps fp32 master weights; compute runs in bf16 (below)
         encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens, device, dtype)
     device = encoder.device
-    add_lora(encoder.model, f.lora_rank, f.lora_alpha, f.lora_dropout)
+    if f.full_ft:
+        encoder.model.requires_grad_(True)
+        if device.type == "cuda":
+            encoder.amp_dtype = torch.bfloat16
+    else:
+        add_lora(encoder.model, f.lora_rank, f.lora_alpha, f.lora_dropout)
     encoder.model.to(device)
     if f.grad_checkpointing:
         kwargs = {"use_reentrant": False}
@@ -111,6 +118,7 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
                 inserted += 1
     likely = (teacher.likely_relevant(cfg, f.train_split, f.empty_teacher_max)
               if f.empty_teacher_filter and head_uses_set(variant, cfg) else {})
+    dense = io.read_candidates(cfg.candidates_dir / f"{f.train_split}.dense.tsv") if f.dense_negatives else {}
     train_qids = [q for q, cs in train_cands.items() if any(c.grade >= train_spec.threshold for c in cs)]
     if max_train_queries is not None:
         train_qids = train_qids[:max_train_queries]
@@ -119,13 +127,14 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
     val_qrels = {q: j for q, j in val_spec.qrels().items() if q in val_cands}
     passages = io.load_collection(cfg.data.collection_train or cfg.data.collection,   # full collection: same text for course pids
                                   {c.pid for q in train_qids for c in train_cands[q]}
+                                  | {c.pid for q in train_qids for c in dense.get(q, [])[: f.negative_depth]}
                                   | {c.pid for cs in val_cands.values() for c in cs[: f.eval_depth]})
 
     head = Reranker(encoder.hidden_size, variant, cfg.model).to(device)
     head.init_prior(1.0 / f.group_size)
-    lora_params = [p for p in encoder.model.parameters() if p.requires_grad]
+    lora_params = [p for p in encoder.model.parameters() if p.requires_grad]   # LoRA adapters, or every weight
     opt = torch.optim.AdamW([
-        {"params": lora_params, "lr": f.lr_lora},
+        {"params": lora_params, "lr": f.lr_backbone if f.full_ft else f.lr_lora},
         {"params": head.parameters(), "lr": f.lr_head},
     ], weight_decay=f.weight_decay)
     total = steps
@@ -136,7 +145,7 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
     tag = out_dir.name
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"[{tag}] {len(train_qids):,} training queries with a positive ({inserted:,} inserted); "
-          f"{sum(p.numel() for p in lora_params) / 1e6:.1f}M LoRA + "
+          f"{sum(p.numel() for p in lora_params) / 1e6:.1f}M {'backbone (full fine-tuning)' if f.full_ft else 'LoRA'} + "
           f"{sum(p.numel() for p in head.parameters()) / 1e6:.2f}M head parameters", flush=True)
 
     best = {"mrr@10": -math.inf}
@@ -146,7 +155,7 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
     resume = out_dir / "resume.pt"
     if resume.exists():
         st = torch.load(resume, map_location="cpu", weights_only=False)
-        load_lora(encoder.model, st["lora"])
+        load_trainable(encoder.model, st["lora"], f.full_ft)
         head.load_state_dict(st["head"])
         opt.load_state_dict(st["opt"])
         sched.load_state_dict(st["sched"])
@@ -170,7 +179,9 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
                 rng.shuffle(fresh)
                 order += fresh
             qids, order = order[: f.queries_per_step], order[f.queries_per_step:]
-            groups = [sample_group(train_cands[q], f.group_size, f.negative_depth, rng, train_spec.threshold)
+            groups = [sample_mixed(train_cands[q], dense.get(q, []), f.group_size, f.negative_depth, f.dense_skip,
+                                   f.dense_share, rng, train_spec.threshold) if f.dense_negatives else
+                      sample_group(train_cands[q], f.group_size, f.negative_depth, rng, train_spec.threshold)
                       for q in qids]
             owners = list(qids)
             if head.use_set and f.empty_rate > 0:
@@ -224,29 +235,67 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
                 if val["mrr@10"] > best["mrr@10"]:
                     best = val | {"step": step}
                     best_head = copy.deepcopy(head.state_dict())
-                    best_lora = lora_state_dict(encoder.model)
+                    best_lora = trainable_state(encoder.model, f.full_ft, keep="best")
             log.write(json.dumps(record) + "\n")
             log.flush()
             if step % f.ckpt_every == 0 and step < steps:
                 tmp = resume.with_suffix(".tmp")
-                torch.save({"step": step, "elapsed": time.time() - start, "lora": lora_state_dict(encoder.model),
+                torch.save({"step": step, "elapsed": time.time() - start, "lora": trainable_state(encoder.model, f.full_ft),
                             "head": head.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
                             "order": order, "best": best, "best_head": best_head, "best_lora": best_lora,
                             "rng": rng.getstate(), "np_rng": np.random.get_state(), "torch_rng": torch.get_rng_state(),
                             "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}, tmp)
                 tmp.replace(resume)
 
-    torch.save({"state": best_lora, "rank": f.lora_rank, "alpha": f.lora_alpha}, out_dir / "adapter.pt")
+    if f.full_ft:
+        torch.save(best_lora, out_dir / "backbone.pt")            # whole backbone, bf16
+    else:
+        torch.save({"state": best_lora, "rank": f.lora_rank, "alpha": f.lora_alpha}, out_dir / "adapter.pt")
     path = out_dir / "best.pt"
     torch.save({
         "state_dict": {k: v.cpu() for k, v in best_head.items()}, "variant": variant, "objective": "listwise_ce+bce",
         "seed": seed, "in_dim": encoder.hidden_size, "model_cfg": vars(cfg.model),
-        "backbone": cfg.backbone.tag, "adapter": "adapter.pt", "finetune_cfg": vars(f) | {"steps": steps},
+        "backbone": cfg.backbone.tag,
+        "adapter": None if f.full_ft else "adapter.pt", "backbone_state": "backbone.pt" if f.full_ft else None, "finetune_cfg": vars(f) | {"steps": steps},
         "val": best,
     }, path)
     (out_dir / "best.json").write_text(json.dumps(best, indent=2))
     resume.unlink(missing_ok=True)
     return path
+
+
+def trainable_state(model: torch.nn.Module, full: bool, keep: str = "resume") -> dict[str, torch.Tensor]:
+    """What training changes: the LoRA adapters, or (full fine-tuning) every backbone tensor. Copies, never views.
+    The kept best is stored in bf16 (it is what evaluation loads); resume points keep fp32 for an exact restart."""
+    if not full:
+        return {k: v.detach().cpu().clone() for k, v in lora_state_dict(model).items()}
+    half = keep == "best"
+    return {k: (v.detach().to("cpu", torch.bfloat16) if half and v.is_floating_point() else v.detach().cpu().clone())
+            for k, v in model.state_dict().items()}
+
+
+def load_trainable(model: torch.nn.Module, state: dict[str, torch.Tensor], full: bool) -> None:
+    if full:
+        model.load_state_dict(state)
+    else:
+        load_lora(model, state)
+
+
+def sample_mixed(bm25: list[io.Candidate], dense: list[io.Candidate], size: int, depth: int, skip: int,
+                 share: float, rng: random.Random, threshold: int) -> list[io.Candidate] | None:
+    """A training group whose negatives come partly from the dense list (ranks skip+1..depth) and the rest from
+    BM25 (ranks 1..depth). Judged positives of either list are never negatives; no passage appears twice."""
+    positives = [c for c in bm25 if c.grade >= threshold][: size - 1]
+    if not positives:
+        return None
+    n_neg = size - len(positives)
+    taken = {c.pid for c in bm25 if c.grade >= threshold} | {c.pid for c in dense if c.grade >= threshold}
+    pool_d = [c for c in dense if skip < c.rank <= depth and c.pid not in taken]
+    chosen_d = rng.sample(pool_d, min(round(n_neg * share), len(pool_d)))
+    taken |= {c.pid for c in chosen_d}
+    pool_b = [c for c in bm25 if c.grade < threshold and c.rank <= depth and c.pid not in taken]
+    chosen_b = rng.sample(pool_b, min(n_neg - len(chosen_d), len(pool_b)))
+    return positives + chosen_b + chosen_d
 
 
 def head_uses_set(variant: str, cfg: Config) -> bool:

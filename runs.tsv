@@ -1,6 +1,6 @@
 # LayaRanker A100 runs on NYU Torch. One row = one Slurm job: LoRA fine-tune, then end-to-end reranking of the listed
 # splits. Columns are separated by "|". `sets` are config overrides (rerank --set ...), applied after A100_SETS.
-# BUDGET_HOURS=520
+# BUDGET_HOURS=500
 # A100_SETS=finetune.steps=3000 finetune.queries_per_step=8 finetune.eval_every=500 finetune.eval_queries=500 backbone.batch_size=256
 # stage | tag              | variant     | seed | hours | sets                                                                     | splits
 0       | lr-smoke         | candidate   | 13   | 0.5   | model.set_token=true model.ordinal=true finetune.steps=40 finetune.eval_every=20 finetune.eval_queries=20 | dl19
@@ -29,3 +29,14 @@ T       | lr-smoke-upload  | candidate   | 13   | 0.5   | model.set_token=true m
 4       | lr-core-500k-s13 | candidate   | 13   | 3.5   | model.set_token=true model.ordinal=true finetune.train_split=train500 data.collection_train=../data/msmarco/collection.tsv finetune.steps=8000 finetune.eval_every=1000 | dev dl19 dl20 calib
 4       | lr-pointwise-500k-s13 | pointwise | 13 | 3.5  | finetune.train_split=train500 data.collection_train=../data/msmarco/collection.tsv finetune.steps=8000 finetune.eval_every=1000 | dev dl19 dl20 calib
 4       | lr-core-500k-16k-s13 | candidate | 13 | 6.5   | model.set_token=true model.ordinal=true finetune.train_split=train500 data.collection_train=../data/msmarco/collection.tsv finetune.steps=16000 finetune.eval_every=1000 | dev dl19 dl20 calib
+# Phase 2, sprint 2a (recipe; findings PHASE2.md). Labels only, course 1M subset, the stage-3 recipe (8,000 steps,
+# train58). Base = lr-core-58k-s13/s14 (stage 3; their val runs come from eval-only jobs). Two seeds per arm, gated on val.
+#   dense:      half of each group's negatives from a bge-base bi-encoder's top 100 over the course subset (ranks 6-100);
+#               the first job mines train58.dense.tsv (~0.5 h), the others wait for it.
+#   fullft:     every backbone weight trained (fp32 master, bf16 compute), learning rate 2e-5; fullft-lr1e5: 1e-5.
+2a      | lr2a-dense-s13        | candidate | 13 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.dense_negatives=true | val dev dl19 dl20 calib
+2a      | lr2a-dense-s14        | candidate | 14 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.dense_negatives=true | val dev dl19 dl20 calib
+2a      | lr2a-fullft-s13       | candidate | 13 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=2e-5 | val dev dl19 dl20 calib
+2a      | lr2a-fullft-s14       | candidate | 14 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=2e-5 | val dev dl19 dl20 calib
+2a      | lr2a-fullft-lr1e5-s13 | candidate | 13 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=1e-5 | val dev dl19 dl20 calib
+2a      | lr2a-fullft-lr1e5-s14 | candidate | 14 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=1e-5 | val dev dl19 dl20 calib

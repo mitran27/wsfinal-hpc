@@ -50,6 +50,10 @@ class TrainedReranker:
             add_lora(self.encoder.model, adapter["rank"], adapter["alpha"], 0.0)
             load_lora(self.encoder.model, adapter["state"])
             self.encoder.model.to(self.device).eval()
+        if meta.get("backbone_state"):          # full fine-tuning: the whole backbone was trained
+            state = torch.load(ckpt.parent / meta["backbone_state"], map_location="cpu")
+            self.encoder.model.load_state_dict(state)
+            self.encoder.model.to(self.device).eval()
         self.batch_size = batch_size or bb.batch_size
 
     @torch.inference_mode()

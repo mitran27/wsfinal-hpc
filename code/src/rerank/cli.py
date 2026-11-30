@@ -206,6 +206,11 @@ def cmd_teacher(cfg, args):
         _print(teacher.score(cfg, args.split, args.depth, (i, n), limit=args.limit))
 
 
+def cmd_densemine(cfg, args):
+    from rerank.data import dense
+    _print(dense.mine(cfg, args.split, args.model, args.depth, args.limit_queries, args.limit_passages))
+
+
 def cmd_gate(cfg, args):
     """Promotion gate on one split: the new recipe must gain ≥ min_gain on average, beat the base on every seed,
     and have a paired-bootstrap 95% lower bound above 0. Seeds are averaged per query first, then queries are
@@ -228,12 +233,25 @@ def cmd_gate(cfg, args):
     a = {q: float(np.mean([val(r, q) for r in args.base])) for q in qids}
     b = {q: float(np.mean([val(r, q) for r in args.new])) for q in qids}
     boot = metrics.paired_bootstrap(a, b)
+
+    def brier(r):   # P(relevant) = sigmoid(run score) vs judged-relevant (unjudged count as 0), over the gate's queries
+        run, z, y = io.read_run(r), [], []
+        for q in qids:
+            for pid, s in run.get(q, []):
+                z.append(s)
+                y.append(float(qrels.get(q, {}).get(pid, 0) >= spec.threshold))
+        return metrics.brier(1 / (1 + np.exp(-np.asarray(z))), np.asarray(y))
+
+    brier_base = float(np.mean([brier(r) for r in args.base]))
+    brier_new = float(np.mean([brier(r) for r in args.new]))
     checks = {"gain_at_least_min": boot["mean_diff"] >= args.min_gain,
               "every_seed_improves": all(n > o for o, n in zip(seed_base, seed_new)),
-              "ci_low_above_zero": boot["ci_low"] > 0}
+              "ci_low_above_zero": boot["ci_low"] > 0,
+              "brier_not_worse": brier_new <= brier_base + args.max_brier_loss}
     result = {"split": args.split, "metric": args.metric, "queries": len(qids),
               "base": [str(r) for r in args.base], "new": [str(r) for r in args.new],
               "per_seed_base": seed_base, "per_seed_new": seed_new, "bootstrap_qid_clustered": boot,
+              "brier_base": brier_base, "brier_new": brier_new,
               "checks": checks, "promote": all(checks.values())}
     out = cfg.results_dir / f"gate.{args.split}.{args.new[0].name.split('-live')[0]}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -270,7 +288,13 @@ def main(argv=None) -> None:
     s.add_argument("split"); s.add_argument("--base", nargs="+", type=Path, required=True)
     s.add_argument("--new", nargs="+", type=Path, required=True)
     s.add_argument("--metric", default="mrr@10"); s.add_argument("--min-gain", type=float, default=0.005)
+    s.add_argument("--max-brier-loss", type=float, default=0.0005)
     s.set_defaults(fn=cmd_gate)
+    s = sub.add_parser("densemine", help="dense hard negatives: bi-encoder top-K over the course collection")
+    s.add_argument("split", help="training candidates file under candidates/, e.g. train58")
+    s.add_argument("--model", default="BAAI/bge-base-en-v1.5"); s.add_argument("--depth", type=int, default=100)
+    s.add_argument("--limit-queries", type=int); s.add_argument("--limit-passages", type=int)
+    s.set_defaults(fn=cmd_densemine)
     s = sub.add_parser("encode"); s.add_argument("splits", **splits_arg)
     s.add_argument("--limit", type=int, help="encode only the first N queries (smoke tests)")
     s.set_defaults(fn=cmd_encode)

@@ -15,6 +15,7 @@ or unadapted ModernBERT-large for the decision-pretraining ablation).
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -164,7 +165,10 @@ class PairEncoder:
     def pooled(self, queries: list[str], passages: list[str]) -> torch.Tensor:
         """Final [CLS] states on the model's device, float32, with autograd left on."""
         ids, mask = self.build_inputs(queries, passages)
-        out = self.model(input_ids=ids.to(self.device), attention_mask=mask.to(self.device))
+        amp = getattr(self, "amp_dtype", None)      # set by full fine-tuning: fp32 weights, bf16 compute
+        ctx = torch.autocast(self.device.type, dtype=amp) if amp is not None else contextlib.nullcontext()
+        with ctx:
+            out = self.model(input_ids=ids.to(self.device), attention_mask=mask.to(self.device))
         return out.last_hidden_state[:, 0].float()
 
     @torch.inference_mode()
