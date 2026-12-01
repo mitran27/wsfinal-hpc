@@ -40,3 +40,17 @@ T       | lr-smoke-upload  | candidate   | 13   | 0.5   | model.set_token=true m
 2a      | lr2a-fullft-s14       | candidate | 14 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=2e-5 | val dev dl19 dl20 calib
 2a      | lr2a-fullft-lr1e5-s13 | candidate | 13 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=1e-5 | val dev dl19 dl20 calib
 2a      | lr2a-fullft-lr1e5-s14 | candidate | 14 | 6    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 finetune.full_ft=true finetune.lr_backbone=1e-5 | val dev dl19 dl20 calib
+# Phase 2a result: no arm passed the gate (dense +0.002, full FT 2e-5 +0.003 with worse Brier, full FT 1e-5 -0.004), so
+# R1 = R0 (LoRA, BM25 negatives) and the composition check is skipped.
+# Phase 2, sprint 2b wave 1 (backbone + 2 attention blocks), on R1. Selection now uses `seldev`: 1,000 MS MARCO dev
+# queries outside the course dev set and with no text match to any training query, so a backbone pretrained on MS MARCO
+# train (Ettin) cannot have seen them (val/calib are MS MARCO training queries). Run jobs/phase2_prep.sh first.
+#   ettin400: cross-encoder/ettin-reranker-400m-v1 (ModernBERT-style, relevance-distilled, same size as Laya)
+#   typed:    convaiinnovations/laya-typed-decisions (newer Laya checkpoint, same architecture)
+#   blocks2:  two candidate-attention blocks instead of one
+2b      | lr2b-ettin400-s13     | candidate | 13 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 backbone.kind=hf backbone.fallback=cross-encoder/ettin-reranker-400m-v1 | seldev val dev dl19 dl20 calib
+2b      | lr2b-ettin400-s14     | candidate | 14 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 backbone.kind=hf backbone.fallback=cross-encoder/ettin-reranker-400m-v1 | seldev val dev dl19 dl20 calib
+2b      | lr2b-typed-s13        | candidate | 13 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 backbone.repo=convaiinnovations/laya-typed-decisions backbone.revision=a4c1ed4979ae6b81cff21b926a801b5b8b4597a3 | seldev val dev dl19 dl20 calib
+2b      | lr2b-typed-s14        | candidate | 14 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 backbone.repo=convaiinnovations/laya-typed-decisions backbone.revision=a4c1ed4979ae6b81cff21b926a801b5b8b4597a3 | seldev val dev dl19 dl20 calib
+2b      | lr2b-blocks2-s13      | candidate | 13 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 model.blocks=2 | seldev val dev dl19 dl20 calib
+2b      | lr2b-blocks2-s14      | candidate | 14 | 4    | model.set_token=true model.ordinal=true finetune.train_split=train58 finetune.steps=8000 finetune.eval_every=1000 model.blocks=2 | seldev val dev dl19 dl20 calib

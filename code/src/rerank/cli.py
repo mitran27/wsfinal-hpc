@@ -206,6 +206,11 @@ def cmd_teacher(cfg, args):
         _print(teacher.score(cfg, args.split, args.depth, (i, n), limit=args.limit))
 
 
+def cmd_seldev(cfg, args):
+    from rerank.data.splits import build_seldev
+    _print(build_seldev(cfg))
+
+
 def cmd_densemine(cfg, args):
     from rerank.data import dense
     _print(dense.mine(cfg, args.split, args.model, args.depth, args.limit_queries, args.limit_passages))
@@ -290,6 +295,8 @@ def main(argv=None) -> None:
     s.add_argument("--metric", default="mrr@10"); s.add_argument("--min-gain", type=float, default=0.005)
     s.add_argument("--max-brier-loss", type=float, default=0.0005)
     s.set_defaults(fn=cmd_gate)
+    sub.add_parser("seldev", help="selection split from MS MARCO dev queries no backbone trained on").set_defaults(
+        fn=cmd_seldev)
     s = sub.add_parser("densemine", help="dense hard negatives: bi-encoder top-K over the course collection")
     s.add_argument("split", help="training candidates file under candidates/, e.g. train58")
     s.add_argument("--model", default="BAAI/bge-base-en-v1.5"); s.add_argument("--depth", type=int, default=100)

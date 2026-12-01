@@ -59,6 +59,8 @@ def split_spec(cfg: Config, name: str) -> SplitSpec:
     d = cfg.data
     if name in TRAIN_POOL:
         return SplitSpec(name, d.queries_train, d.qrels_train, 1, cfg.splits_dir / f"{name}.qids")
+    if name == "seldev":       # selection: MS MARCO dev queries no backbone has trained on (see build_seldev)
+        return SplitSpec(name, d.queries_dev, d.qrels_dev_full, 1, cfg.splits_dir / "seldev.qids")
     if name == "dev":
         return SplitSpec(name, d.queries_dev, d.qrels_dev, 1)
     if name == "dl19":
@@ -114,4 +116,43 @@ def build_splits(cfg: Config) -> dict:
         io.write_qids(sorted(qids, key=io.qid_sort_key), cfg.splits_dir / f"{name}.qids")
         stats[name] = len(qids)
     (cfg.splits_dir / "stats.json").write_text(json.dumps(stats, indent=2))
+    return stats
+
+
+def build_seldev(cfg: Config, n: int = 1000, seed: int = 13) -> dict:
+    """`seldev`: a selection split no pretrained backbone has seen.
+
+    `val` and `calib` are held-out MS MARCO *training* queries, which published rerankers (e.g. Ettin, trained on
+    MS MARCO train) may have seen, so comparing backbones on them would favour those models. `seldev` takes MS MARCO
+    *dev* queries instead: outside the course's 1,000 reported dev queries and TREC DL, with no normalized-text match
+    to any MS MARCO training query or reported query, and with a judged positive inside the course 1M collection.
+    """
+    corpus = io.collection_ids(cfg.data.collection)
+    full = io.load_qrels(cfg.data.qrels_dev_full)
+    texts = io.load_queries(cfg.data.queries_dev, set(full))
+    reported = {}
+    for name in HELD_OUT:
+        reported |= split_spec(cfg, name).queries()
+    banned = {normalize(t) for t in reported.values()}
+    banned |= {normalize(t) for t in io.load_queries(cfg.data.queries_train).values()}
+    stats = {"dev_queries_with_qrels": len(full), "reported_id": 0, "missing_text": 0, "no_positive_in_corpus": 0,
+             "text_overlap": 0}
+    eligible = []
+    for qid in sorted(full, key=io.qid_sort_key):
+        if qid in reported:
+            stats["reported_id"] += 1
+        elif qid not in texts:
+            stats["missing_text"] += 1
+        elif not any(g >= 1 and pid in corpus for pid, g in full[qid].items()):
+            stats["no_positive_in_corpus"] += 1
+        elif normalize(texts[qid]) in banned:
+            stats["text_overlap"] += 1
+        else:
+            eligible.append(qid)
+    stats["eligible"] = len(eligible)
+    random.Random(seed).shuffle(eligible)
+    chosen = sorted(eligible[:n], key=io.qid_sort_key)
+    io.write_qids(chosen, cfg.splits_dir / "seldev.qids")
+    stats["seldev"] = len(chosen)
+    (cfg.splits_dir / "seldev.stats.json").write_text(json.dumps(stats, indent=2))
     return stats

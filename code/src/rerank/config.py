@@ -23,6 +23,7 @@ class DataConfig:
     qrels_dl20: Path
     work_dir: Path = Path("work")
     collection_train: Path | None = None   # full MS MARCO collection (8.8M) for training passages; None: `collection`
+    qrels_dev_full: Path | None = None     # official MS MARCO dev qrels (55,578 queries): source of the `seldev` split
 
 
 @dataclass
