@@ -14,5 +14,11 @@ from huggingface_hub import snapshot_download
 for repo, rev, pats in [('BAAI/bge-base-en-v1.5', None, ['*.json', '*.safetensors', '*.txt']),
                         ('cross-encoder/ettin-reranker-400m-v1', '5dca36282a5d85f368d2544002513a29159b4c9e', ['config.json', 'model.safetensors', 'tokenizer*', 'special_tokens_map.json']),
                         ('convaiinnovations/laya-typed-decisions', 'a4c1ed4979ae6b81cff21b926a801b5b8b4597a3', ['encoder/config.json', 'tokenizer/*', 'model.safetensors'])]:
-    print(repo, 'ready:', snapshot_download(repo, revision=rev, allow_patterns=pats))
+    path = snapshot_download(repo, revision=rev, allow_patterns=pats)
+    if rev:   # a pinned download writes no refs/main, and offline loading by repo name needs it
+        import pathlib
+        refs = pathlib.Path(path).parents[1] / 'refs'
+        refs.mkdir(exist_ok=True)
+        (refs / 'main').write_text(rev)
+    print(repo, 'ready:', path)
 "
