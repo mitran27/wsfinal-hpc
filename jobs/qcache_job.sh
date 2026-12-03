@@ -1,0 +1,25 @@
+#!/bin/bash
+# Inside a qcache job: build the training sample if needed, then encode each split with the frozen reranker.
+source "$(dirname "$0")/env.sh"
+export HF_HUB_OFFLINE=1
+O=$W/out/$TAG; mkdir -p $O/runs $O/meta; LOG=$O/train.log; start=$(date +%s)
+echo "TAG=$TAG sets=[$QSETS] splits=[$QSPLITS] start $(date)" | tee $LOG
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
+cp $R/code/configs/pilot.toml $W/configs/pilot.toml
+ARGS=""; for s in $QSETS; do ARGS="$ARGS --set $s"; done
+[ -s $W/work/candidates/train58.tsv ] || { cat $R/ids/train58.tsv.part-* > $W/work/candidates/train58.tsv.$SLURM_JOB_ID && mv $W/work/candidates/train58.tsv.$SLURM_JOB_ID $W/work/candidates/train58.tsv; }
+( flock 9   # the training sample is rebuilt from train58 with a fixed seed; it must equal the one built on the Mac
+  [ -s $W/work/candidates/qtrain.tsv ] || rerank qtrain 2>&1 | tee -a $LOG
+) 9>$W/work/candidates/.qtrain.lock
+cmp -s $W/work/splits/qtrain.qids $R/ids/qtrain.qids || { echo "STOPPED: qtrain sample differs from ids/qtrain.qids" | tee -a $LOG; exit 7; }
+RC=0
+for s in $QSPLITS; do
+  rerank $ARGS encode $s 2>&1 | grep -v -i warn | tee -a $LOG
+  [ ${PIPESTATUS[0]} = 0 ] || { RC=1; break; }
+done
+cp $W/work/runs/raw-*.run $O/runs/ 2>/dev/null
+for d in $W/work/features/*/; do for s in $QSPLITS; do [ -f $d$s/meta.json ] && cp $d$s/meta.json $O/meta/$(basename $d).$s.json; done; done
+hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
+printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d}\n' $TAG $hours "$SLURM_JOB_ID" $RC > $O/job.json
+echo "end $(date) rc=$RC a100_hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
+exit $RC

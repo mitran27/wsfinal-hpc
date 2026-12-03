@@ -5,6 +5,7 @@ Layout of `work/features/<backbone tag>/<split>/`:
     pairs.tsv     the candidate rows that were encoded (candidate-file format);
                   row i of pairs.tsv is row i of vectors.npy
     vectors.npy   float16 [num_pairs, hidden]
+    scores.npy    float32 [num_pairs] raw ranking score r_i (frozen rerankers only)
     meta.json     backbone tag, hidden size, pair count
 
 The training split encodes the sampled groups (`train.groups.tsv`); every other
@@ -45,14 +46,20 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
     if encoder is None:
         bb = cfg.backbone
         device = pick_device()
-        encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens,
-                              device, pick_dtype(bb.dtype, device))
+        if bb.kind in FROZEN_KINDS:
+            from rerank.models.frozen import load_frozen
+            encoder = load_frozen(bb, device, pick_dtype(bb.dtype, device))
+        else:
+            encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens,
+                                  device, pick_dtype(bb.dtype, device))
+    frozen = hasattr(encoder, "score_pairs")
 
     out = cfg.feature_dir / split
     out.mkdir(parents=True, exist_ok=True)
     tmp = out / "vectors.partial.npy"
     vectors = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float16,
                                         shape=(len(flat), encoder.hidden_size))
+    scores = np.zeros(len(flat), dtype=np.float32)
     # Encode in length order to minimise padding; write back in file order.
     order = sorted(range(len(flat)), key=lambda i: len(passages[flat[i][1].pid]))
     bs = cfg.backbone.batch_size
@@ -61,7 +68,12 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
         idx = order[b: b + bs]
         qs = [queries[flat[i][0]] for i in idx]
         ps = [passages[flat[i][1].pid] for i in idx]
-        vectors[idx] = encoder.encode(qs, ps).numpy().astype(np.float16)
+        if frozen:
+            h, r = encoder.score_pairs(qs, ps)
+            vectors[idx] = h.numpy().astype(np.float16)
+            scores[idx] = r.numpy()
+        else:
+            vectors[idx] = encoder.encode(qs, ps).numpy().astype(np.float16)
         if (b // bs) % 200 == 0:
             print(f"[encode {split}] {b + len(idx):,}/{len(flat):,} pairs "
                   f"({time.time() - start:.0f}s)", flush=True)
@@ -69,10 +81,28 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
     del vectors
     tmp.replace(out / "vectors.npy")
     io.write_candidates(candidates, out / "pairs.tsv")
+    if frozen:
+        np.save(out / "scores.npy", scores)
+        write_raw_run(cfg, split, flat, scores)
     meta = {"backbone": cfg.backbone.tag, "hidden": encoder.hidden_size, "pairs": len(flat),
             "queries": len(candidates), "seconds": round(time.time() - start, 1)}
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     return out
+
+
+FROZEN_KINDS = ("qwen-reranker", "st-crossencoder")
+
+
+def write_raw_run(cfg: Config, split: str, flat, scores: np.ndarray) -> Path:
+    """The frozen reranker's own ranking: sort by r_i, ties broken by passage id (string order)."""
+    run: dict[str, list] = {}
+    for (qid, c), r in zip(flat, scores.tolist()):
+        run.setdefault(qid, []).append((c.pid, r))
+    run = {q: sorted(v, key=lambda t: (-t[1], t[0])) for q, v in run.items()}
+    tag = f"raw-{cfg.backbone.tag}"
+    path = cfg.runs_dir / f"{tag}.{split}.run"
+    io.write_run(run, path, tag)
+    return path
 
 
 @dataclass(frozen=True)

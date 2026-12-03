@@ -75,9 +75,14 @@ def cmd_groups(cfg, args):
 def cmd_encode(cfg, args):
     from rerank.features import encode_split
     from rerank.models.backbone import PairEncoder, load_backbone, pick_device, pick_dtype
+    from rerank.features import FROZEN_KINDS
     bb = cfg.backbone
     device = pick_device()
-    encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens, device, pick_dtype(bb.dtype, device))
+    if bb.kind in FROZEN_KINDS:
+        from rerank.models.frozen import load_frozen
+        encoder = load_frozen(bb, device, pick_dtype(bb.dtype, device))
+    else:
+        encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens, device, pick_dtype(bb.dtype, device))
     for name in _splits(args.splits):
         print(encode_split(cfg, name, encoder, args.limit))
 
@@ -211,6 +216,11 @@ def cmd_seldev(cfg, args):
     _print(build_seldev(cfg))
 
 
+def cmd_qtrain(cfg, args):
+    from rerank.data.splits import build_qtrain
+    _print(build_qtrain(cfg, args.n, args.pairs, args.seed))
+
+
 def cmd_densemine(cfg, args):
     from rerank.data import dense
     _print(dense.mine(cfg, args.split, args.model, args.depth, args.limit_queries, args.limit_passages))
@@ -297,6 +307,9 @@ def main(argv=None) -> None:
     s.set_defaults(fn=cmd_gate)
     sub.add_parser("seldev", help="selection split from MS MARCO dev queries no backbone trained on").set_defaults(
         fn=cmd_seldev)
+    s = sub.add_parser("qtrain", help="LayaRanker-Q training sample: N train58 queries x up to P pairs")
+    s.add_argument("--n", type=int, default=12000); s.add_argument("--pairs", type=int, default=32)
+    s.add_argument("--seed", type=int, default=13); s.set_defaults(fn=cmd_qtrain)
     s = sub.add_parser("densemine", help="dense hard negatives: bi-encoder top-K over the course collection")
     s.add_argument("split", help="training candidates file under candidates/, e.g. train58")
     s.add_argument("--model", default="BAAI/bge-base-en-v1.5"); s.add_argument("--depth", type=int, default=100)

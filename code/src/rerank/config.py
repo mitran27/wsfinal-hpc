@@ -54,6 +54,7 @@ class BackboneConfig:
     repo: str = "convaiinnovations/laya"
     revision: str = "1c5edc17a7acd8701df6fc341c0d179f1c62c982"
     fallback: str = "answerdotai/ModernBERT-base"
+    fallback_revision: str | None = None   # pinned revision for kinds that load `fallback` (frozen rerankers)
     max_length: int = 256
     max_query_tokens: int = 64
     batch_size: int = 64
