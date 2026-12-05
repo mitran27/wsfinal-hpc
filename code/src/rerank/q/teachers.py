@@ -157,7 +157,11 @@ def screen(cfg: Config, names=tuple(TEACHERS)) -> dict:
             continue
         c, s = np.load(d / "calib.npz"), np.load(d / "seldev.npz")
         yc, ys = (c["grade"] >= 1).astype(float), (s["grade"] >= 1).astype(float)
-        cal = PlattCalibrator.fit(_logit(c["p_rel"]), yc)
+        try:
+            cal = PlattCalibrator.fit(_logit(c["p_rel"]), yc)
+        except ValueError as e:                                   # too few positives to calibrate: not eligible
+            out[n] = {"eligible": False, "reason": str(e)}
+            continue
         ps = cal.apply(_logit(s["p_rel"]))
         rate = float(yc.mean())
         from rerank.q.report import auroc

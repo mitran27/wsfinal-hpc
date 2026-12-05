@@ -8,6 +8,7 @@ source-calibrated (intercepts fitted on calib); cross-year DL fits are a separat
 Primary tests (labels-only, 3 seeds, seed-averaged per query, Holm over the two):
     T1  attn_hurdle vs ffn_hurdle, binary Brier on pooled DL19+DL20 judged pairs (source-calibrated)
     T2  attn_hurdle vs attn_indep, decision F1 (cap 10) on fully judged DL subpools (source-calibrated)
+Secondary (reported, outside the Holm family): A1 depth ablation, attn_hurdle_b2 vs attn_hurdle on the T1 metric.
 """
 
 from __future__ import annotations
@@ -22,7 +23,8 @@ from rerank.decision import set_scores
 from rerank.q import decide
 
 B_BOOT, B_PERM = 10000, 10000
-ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle")
+ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2")
+PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
 
 
 def auroc(scores, labels) -> float:
@@ -215,7 +217,8 @@ def build(cfg, tag: str) -> dict:
 
     tests = {}
     for name, (a, b, kind, key, sign) in {"T1_brier_attn_vs_ffn": ("attn_hurdle", "ffn_hurdle", "ord", "brier_judged", -1),
-                                          "T2_f1_hurdle_vs_indep": ("attn_hurdle", "attn_indep", "sub", "f1_ef1", 1)}.items():
+                                          "T2_f1_hurdle_vs_indep": ("attn_hurdle", "attn_indep", "sub", "f1_ef1", 1),
+                                          "A1_brier_2blocks_vs_1": ("attn_hurdle_b2", "attn_hurdle", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -226,8 +229,8 @@ def build(cfg, tag: str) -> dict:
             tests[name] = paired(diff) | {"a": a, "b": b, "metric": key, "pools": kind,
                                           "better_if": "negative" if sign < 0 else "positive"}
     if tests:
-        adj = holm({k: v["p"] for k, v in tests.items()})
-        for k in tests:
+        adj = holm({k: v["p"] for k, v in tests.items() if k in PRIMARY})
+        for k in adj:
             tests[k]["p_holm"] = adj[k]
     res["tests"] = tests
     res["extensions"] = _extensions(res, ms)
@@ -303,11 +306,11 @@ def tables_md(res: dict, ms: dict) -> str:
         L.append(f"| {m} | {_f(k_(m,'dl19','sub','aurc_utility'),3)} / {_f(k_(m,'dl20','sub','aurc_utility'),3)} | "
                  f"{_f(k_(m,'dl19','sub','aurc_set_prob'),3)} / {_f(k_(m,'dl20','sub','aurc_set_prob'),3)} | "
                  f"{_f(k_(m,'dl19','sub','aurc_max_p'),3)} / {_f(k_(m,'dl20','sub','aurc_max_p'),3)} |")
-    L += ["", "## Primary tests (labels-only heads, 3 seeds, seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth ablation secondary (labels-only heads, 3 seeds, seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "
-                 f"[{_f(t['ci_low'],5)}, {_f(t['ci_high'],5)}] | {_f(t['p'],4)} | {_f(t['p_holm'],4)} | {t['n']} |")
+                 f"[{_f(t['ci_low'],5)}, {_f(t['ci_high'],5)}] | {_f(t['p'],4)} | {_f(t.get('p_holm'),4) if 'p_holm' in t else 'secondary'} | {t['n']} |")
     L += ["", "## Training extensions (attention hurdle, seed-averaged)", "",
           "| Stage | seldev Brier (selection) | seldev F1 | DL19 Brier | DL20 Brier | DL19 sub F1 | DL20 sub F1 |",
           "|---|---|---|---|---|---|---|"]

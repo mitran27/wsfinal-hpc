@@ -1,0 +1,2 @@
+[console_scripts]
+rerank = rerank.cli:main

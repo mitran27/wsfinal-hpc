@@ -57,7 +57,7 @@ def _qrels(path: Path) -> dict[str, dict[str, int]]:
 
 def split_spec(cfg: Config, name: str) -> SplitSpec:
     d = cfg.data
-    if name in ("train58", "train500", "qtrain"):     # training-query pools named by their qids file
+    if name in ("train58", "train500", "qtrain", "qtrain58"):     # training-query pools named by their qids file
         return SplitSpec(name, d.queries_train, d.qrels_train, 1, cfg.splits_dir / f"{name}.qids")
     if name in TRAIN_POOL:
         return SplitSpec(name, d.queries_train, d.qrels_train, 1, cfg.splits_dir / f"{name}.qids")
@@ -160,17 +160,19 @@ def build_seldev(cfg: Config, n: int = 1000, seed: int = 13) -> dict:
     return stats
 
 
-def build_qtrain(cfg: Config, n: int = 12000, pairs: int = 32, seed: int = 13) -> dict:
+def build_qtrain(cfg: Config, n: int = 12000, pairs: int = 32, seed: int = 13, name: str = "qtrain") -> dict:
     """LayaRanker-Q stage 0 training sample: `n` train58 queries (fixed seed), up to `pairs` candidates each.
 
     Every judged positive in the BM25 top-100 pool is kept (a known positive when available); the rest are
     distractors drawn uniformly from the same pool; candidates stay in BM25 order. Writes candidates/qtrain.tsv
-    and splits/qtrain.qids.
+    and splits/qtrain.qids (or <name>.tsv / <name>.qids; qtrain58 = every train58 query, n ignored).
     """
     import random
 
     pool = io.read_candidates(cfg.candidates_dir / "train58.tsv")
     rng = random.Random(seed)
+    if name == "qtrain58":
+        n = len(pool)
     qids = sorted(rng.sample(sorted(pool, key=io.qid_sort_key), min(n, len(pool))), key=io.qid_sort_key)
     out, with_pos = {}, 0
     for q in qids:
@@ -180,9 +182,9 @@ def build_qtrain(cfg: Config, n: int = 12000, pairs: int = 32, seed: int = 13) -
         keep = {c.pid for c in pos} | {c.pid for c in rng.sample(rest, min(pairs - len(pos), len(rest)))}
         out[q] = [c for c in cands if c.pid in keep]
         with_pos += bool(pos)
-    io.write_candidates(out, cfg.candidates_dir / "qtrain.tsv")
-    (cfg.splits_dir / "qtrain.qids").write_text("".join(q + "\n" for q in qids))
+    io.write_candidates(out, cfg.candidates_dir / f"{name}.tsv")
+    (cfg.splits_dir / f"{name}.qids").write_text("".join(q + "\n" for q in qids))
     stats = {"queries": len(out), "with_positive": with_pos, "pairs": sum(map(len, out.values())),
              "seed": seed, "pairs_per_query": pairs, "source": "train58"}
-    (cfg.candidates_dir / "qtrain.stats.json").write_text(json.dumps(stats, indent=2))
+    (cfg.candidates_dir / f"{name}.stats.json").write_text(json.dumps(stats, indent=2))
     return stats

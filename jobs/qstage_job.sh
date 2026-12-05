@@ -1,0 +1,30 @@
+#!/bin/bash
+# Inside a qstage job (see qstage.sh). Outputs: the exports/teacher scores + logs in out/<tag>/.
+source "$(dirname "$0")/env.sh"
+export HF_HUB_OFFLINE=1
+O=$W/out/$TAG; mkdir -p $O; LOG=$O/train.log; start=$(date +%s)
+export RERANK_Q_TRAIN=${RERANK_Q_TRAIN:-qtrain}
+D=$QARG; [ "$RERANK_Q_TRAIN" = qtrain ] || D="$QARG+$RERANK_Q_TRAIN"      # work/q/<backbone>[+qtrain58]
+echo "TAG=$TAG stage=$QSTAGE arg=$QARG train=$RERANK_Q_TRAIN start $(date)" | tee $LOG
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
+cp $R/code/configs/pilot.toml $W/configs/pilot.toml
+run() { rerank "$@" 2>&1 | grep -v -i warn | tee -a $LOG; return ${PIPESTATUS[0]}; }
+RC=0
+case $QSTAGE in
+  heads) run qheads --backbone $QARG || RC=1
+         run qpick > /dev/null; cp $W/work/q/pick.json $O/ 2>/dev/null
+         mkdir -p $O/q; cp -r "$W/work/q/$D" $O/q/ ;;
+  teach) set -- $QARG; T=$1; shift
+         [[ " $* " == *" qtrain58 "* ]] && { cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: no qtrain58 sample (run qcache.sh <b> qtrain58 first)" | tee -a $LOG; exit 7; }; }
+         run qteach $T "$@" --batch-size 128 || RC=1
+         mkdir -p $O/teachers/$T; for s in "$@"; do cp $W/work/teachers/$T/$s.* $O/teachers/$T/ 2>/dev/null; done ;;
+  ext)   run qscreen || RC=1
+         [ $RC = 0 ] && { run qext --backbone $QARG || RC=1; }
+         mkdir -p $O/q $O/teachers; cp $W/work/teachers/screen.json $O/teachers/ 2>/dev/null
+         cp -r "$W/work/q/$D" $O/q/ ;;
+  *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
+esac
+hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
+printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d}\n' $TAG $hours "$SLURM_JOB_ID" $RC > $O/job.json
+echo "end $(date) rc=$RC a100_hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
+exit $RC

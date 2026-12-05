@@ -12,6 +12,10 @@ ARGS=""; for s in $QSETS; do ARGS="$ARGS --set $s"; done
   [ -s $W/work/candidates/qtrain.tsv ] || rerank qtrain 2>&1 | tee -a $LOG
 ) 9>$W/work/candidates/.qtrain.lock
 cmp -s $W/work/splits/qtrain.qids $R/ids/qtrain.qids || { echo "STOPPED: qtrain sample differs from ids/qtrain.qids" | tee -a $LOG; exit 7; }
+if [[ " $QSPLITS " == *" qtrain58 "* ]]; then    # the 58k sample (every train58 query), same rule and seed
+  ( flock 9; [ -s $W/work/candidates/qtrain58.tsv ] || rerank qtrain --name qtrain58 2>&1 | tee -a $LOG ) 9>$W/work/candidates/.qtrain58.lock
+  cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: qtrain58 sample differs from ids/qtrain58.qids" | tee -a $LOG; exit 7; }
+fi
 RC=0
 for s in $QSPLITS; do
   rerank $ARGS encode $s 2>&1 | grep -v -i warn | tee -a $LOG

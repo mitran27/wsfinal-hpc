@@ -25,7 +25,7 @@ from rerank.q.head import QHead, hurdle_terms
 from rerank.q.losses import SOFT, brier_terms, objective, targets
 from rerank.q.store import Cache, TrainSampler, write_json
 
-SEEDS = (13, 14, 15)
+SEEDS = (13, 14, 15, 16, 17)
 LRS = (1e-4, 3e-4)
 STEPS = {"labels": 3000, "distill": 2000, "cont": 2000, "rlcd": 1000, "rcont": 1000}
 EVAL_AT = {50, 100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000}   # dense early: CPU preflight overfit after ~100 steps
@@ -35,13 +35,16 @@ QUERIES_PER_STEP = 64
 SIGMA, K_SAMPLES, KL_W = 0.15, 4, 0.1
 EVAL_SPLITS = ("seldev", "calib", "val", "dev", "dl19", "dl20")
 THRESH = {"dl19": 2, "dl20": 2}
+# Training sample: qtrain (12k train58 queries, the default) or qtrain58 (all ~58k train58 queries, same 32 pairs per
+# query; the data-size ablation). Non-default samples write to work/q/<backbone>+<sample>.
+TRAIN = __import__("os").environ.get("RERANK_Q_TRAIN", "qtrain")
 if __import__("os").environ.get("RERANK_Q_SMOKE"):          # CPU preflight: tiny runs, same code path
     SEEDS, LRS, EVAL_EVERY, QUERIES_PER_STEP = (13, 14), (1e-3,), 20, 16
     STEPS = {k: 40 for k in STEPS}
 
 
 def qdir(cfg: Config, tag: str) -> Path:
-    return cfg.work / "q" / tag
+    return cfg.work / "q" / (tag if TRAIN == "qtrain" else f"{tag}+{TRAIN}")
 
 
 # ---------------------------------------------------------------- forward over pools
@@ -194,17 +197,17 @@ def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict,
 def load_caches(cfg: Config, tag: str, device) -> dict:
     root = cfg.work / "features" / tag
     caches = {}
-    for s in ("qtrain",) + EVAL_SPLITS:
+    for s in (TRAIN,) + EVAL_SPLITS:
         if (root / s / "scores.npy").exists():
-            caches[s] = Cache(root / s, device if s == "qtrain" else None)
+            caches["qtrain" if s == TRAIN else s] = Cache(root / s, device if s == TRAIN else None)
     missing = [s for s in ("qtrain", "seldev", "calib") if s not in caches]
     if missing:
-        raise FileNotFoundError(f"{root}: missing cached splits {missing}")
+        raise FileNotFoundError(f"{root}: missing cached splits {[TRAIN if m == 'qtrain' else m for m in missing]}")
     return caches
 
 
 # ---------------------------------------------------------------- stages
-def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle")) -> dict:
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
     a0, b0 = global_platt(tr)
@@ -254,7 +257,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
     from rerank.q import teachers as T
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
-    tgt = T.targets(cfg, "qtrain")
+    tgt = T.targets(cfg, TRAIN)
     extra = None
     if tgt is not None:
         if list(tgt["pid"]) != list(tr.pids):

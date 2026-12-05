@@ -13,6 +13,10 @@ Variants
 - attn_indep   same block, no hurdle: a := u, p_i := b_i
 - ffn_hurdle   the same block with attention replaced by a parameter-matched FFN (each passage alone);
                the pool summary is the masked mean of the passage outputs (plus a learned [SET] vector)
+- attn_hurdle_score  feature ablation (Choppy-style, Bahri et al. 2020): attn_hurdle that sees only the raw scores r_i
+               (the reranker vectors h_i are zeroed), so any gain of attn_hurdle over it comes from h_i
+- attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
+               blocks for re-ranking because of overfitting; our Sprint 2b depth screen found +0.0006)
 
 Ranking never changes: alpha > 0, so b_i, p_i are increasing in r_i within a pool.
 """
@@ -27,7 +31,8 @@ from torch.nn import functional as F
 
 from rerank.models.head import CandidateBlock
 
-VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle")
+VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score")
+BLOCKS = {"attn_hurdle_b2": 2}
 
 
 def softplus_inv(x: float) -> float:
@@ -50,6 +55,8 @@ class QHead(nn.Module):
         self.hurdle = variant != "attn_indep"
         self.proj = nn.Linear(in_dim + 1, width)                 # h_i plus the standardised raw score
         self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant != "ffn_hurdle")
+        self.extra = nn.ModuleList(CandidateBlock(width, heads, ff_width, dropout, attention=True)
+                                   for _ in range(BLOCKS.get(variant, 1) - 1))
         self.norm = nn.LayerNorm(width)
         self.set_vec = nn.Parameter(torch.randn(width) * 0.02)
         self.pool_out = nn.Linear(width + 1, 3)                  # [alpha_raw, beta, set_logit] from [SET] + log n
@@ -71,6 +78,8 @@ class QHead(nn.Module):
         if not bool(valid.any(1).all()):
             raise ValueError("every pool needs at least one valid candidate")
         rz = ((r - self.r_mean) / self.r_std).masked_fill(~valid, 0.0)
+        if self.variant == "attn_hurdle_score":
+            feats = torch.zeros_like(feats)
         x = self.proj(torch.cat([feats, rz.unsqueeze(-1)], -1))
         n = x.shape[1]
         if self.variant == "ffn_hurdle":
@@ -80,7 +89,10 @@ class QHead(nn.Module):
         else:
             x = torch.cat([x, self.set_vec.expand(x.shape[0], 1, -1)], 1)
             v = torch.cat([valid, valid.new_ones(valid.shape[0], 1)], 1)
-            out = self.norm(self.block(x, v))
+            out = self.block(x, v)
+            for blk in self.extra:
+                out = blk(out, v)
+            out = self.norm(out)
             pool, out = out[:, n], out[:, :n]
         n_valid = valid.sum(1, keepdim=True).to(pool.dtype)
         po = self.pool_out(torch.cat([pool, torch.log(n_valid)], -1))

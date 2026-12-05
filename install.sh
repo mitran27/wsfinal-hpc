@@ -21,6 +21,9 @@ for src in "$@"; do
     cp "$r"/runs/*.run "$REPO/work/runs/" 2>/dev/null || true
     cp "$r"/set_logits/*.json "$REPO/work/results/set_logits/" 2>/dev/null || true
     cp "$r"/timings/*.json "$REPO/work/results/timings/" 2>/dev/null || true
+    [ -d "$r/q" ] && { mkdir -p "$REPO/work/q"; cp -R "$r"/q/. "$REPO/work/q/"; }                    # LayaRanker-Q exports
+    [ -d "$r/teachers" ] && { mkdir -p "$REPO/work/teachers"; cp -R "$r"/teachers/. "$REPO/work/teachers/"; }
+    [ -f "$r/pick.json" ] && { mkdir -p "$REPO/work/q"; cp "$r/pick.json" "$REPO/work/q/"; }
     echo "installed $tag ($(grep -o '"a100_hours": [0-9.]*' "$j"))"
   done
 done
