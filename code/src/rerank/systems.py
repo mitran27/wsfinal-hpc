@@ -42,12 +42,14 @@ class TrainedReranker:
         self.name = ckpt.parent.name
         self.device = pick_device()
         bb = cfg.backbone
-        self.encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens,
-                                   self.device, pick_dtype(bb.dtype, self.device))
+        from rerank.models.backbone import make_pair_encoder
+        self.encoder = make_pair_encoder(bb, self.device, pick_dtype(bb.dtype, self.device))
         self.head, meta = load_checkpoint(ckpt, self.device)
         if meta.get("adapter"):
             adapter = torch.load(ckpt.parent / meta["adapter"], map_location="cpu")
-            add_lora(self.encoder.model, adapter["rank"], adapter["alpha"], 0.0)
+            from rerank.models.lora import DEFAULT_TARGETS
+            add_lora(self.encoder.model, adapter["rank"], adapter["alpha"], 0.0,
+                     targets=getattr(self.encoder, "lora_targets", DEFAULT_TARGETS))
             load_lora(self.encoder.model, adapter["state"])
             self.encoder.model.to(self.device).eval()
         if meta.get("backbone_state"):          # full fine-tuning: the whole backbone was trained

@@ -174,3 +174,54 @@ class PairEncoder:
     @torch.inference_mode()
     def encode(self, queries: list[str], passages: list[str]) -> torch.Tensor:
         return self.pooled(queries, passages).cpu()
+
+
+QWEN_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+class QwenPairEncoder:
+    """Qwen3-Reranker as a trainable pair encoder (LoRA row): the official prompt, the final hidden state at the
+    last position (left padding), so the same LayaRanker head can sit on it. Same interface as PairEncoder."""
+
+    lora_targets = QWEN_LORA_TARGETS
+
+    def __init__(self, cfg: BackboneConfig, device: torch.device | None = None, dtype: torch.dtype | None = None) -> None:
+        from transformers import AutoModel, AutoTokenizer
+
+        from rerank.models.frozen import QWEN_PREFIX, QWEN_SUFFIX, QWEN_TASK
+        kw = {"revision": cfg.fallback_revision} if cfg.fallback_revision else {}
+        self.device = device or pick_device()
+        self.dtype = dtype or pick_dtype("auto", self.device)
+        self.tok = AutoTokenizer.from_pretrained(cfg.fallback, padding_side="left", **kw)
+        self.model = AutoModel.from_pretrained(cfg.fallback, attn_implementation="sdpa", **kw).to(self.device, self.dtype).eval()
+        self.hidden_size = self.model.config.hidden_size
+        self.max_length = cfg.max_length
+        self.task = QWEN_TASK
+        self.prefix = self.tok.encode(QWEN_PREFIX, add_special_tokens=False)
+        self.suffix = self.tok.encode(QWEN_SUFFIX, add_special_tokens=False)
+
+    def build_inputs(self, queries: list[str], passages: list[str]):
+        body = [f"<Instruct>: {self.task}\n<Query>: {q}\n<Document>: {p}" for q, p in zip(queries, passages)]
+        enc = self.tok(body, padding=False, truncation="longest_first", return_attention_mask=False,
+                       max_length=self.max_length - len(self.prefix) - len(self.suffix))
+        enc["input_ids"] = [self.prefix + ids + self.suffix for ids in enc["input_ids"]]
+        return self.tok.pad(enc, padding=True, return_tensors="pt")
+
+    def pooled(self, queries: list[str], passages: list[str]) -> torch.Tensor:
+        enc = self.build_inputs(queries, passages).to(self.device)
+        amp = getattr(self, "amp_dtype", None)
+        ctx = torch.autocast(self.device.type, dtype=amp) if amp is not None else contextlib.nullcontext()
+        with ctx:
+            out = self.model(**enc)
+        return out.last_hidden_state[:, -1].float()
+
+    @torch.inference_mode()
+    def encode(self, queries: list[str], passages: list[str]) -> torch.Tensor:
+        return self.pooled(queries, passages).cpu()
+
+
+def make_pair_encoder(cfg: BackboneConfig, device: torch.device, dtype: torch.dtype):
+    """The trainable pair encoder for a backbone config (LoRA / full fine-tuning and end-to-end reranking)."""
+    if cfg.kind == "qwen-reranker":
+        return QwenPairEncoder(cfg, device, dtype)
+    return PairEncoder(load_backbone(cfg), cfg.max_length, cfg.max_query_tokens, device, dtype)

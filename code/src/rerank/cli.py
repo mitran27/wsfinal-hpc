@@ -221,6 +221,54 @@ def cmd_qtrain(cfg, args):
     _print(build_qtrain(cfg, args.n, args.pairs, args.seed))
 
 
+def _q_backbone(cfg, name):
+    if name != "auto":
+        return name
+    from rerank.q.train import pick_backbone
+    pick = pick_backbone(cfg)["pick"]
+    if pick is None:
+        raise SystemExit("no cached backbone with seldev and qtrain features yet")
+    return pick
+
+
+def cmd_qpick(cfg, args):
+    from rerank.q.train import pick_backbone
+    _print(pick_backbone(cfg))
+
+
+def cmd_qheads(cfg, args):
+    from rerank.models.backbone import pick_device
+    from rerank.q.train import stage_labels
+    _print(stage_labels(cfg, _q_backbone(cfg, args.backbone), pick_device()))
+
+
+def cmd_qteach(cfg, args):
+    from rerank.models.backbone import pick_device
+    from rerank.q.teachers import LayaTeacher, score_split
+    t = LayaTeacher(args.name, pick_device())
+    for s in args.splits:
+        print(score_split(cfg, t, s, args.batch_size, args.limit))
+
+
+def cmd_qscreen(cfg, args):
+    from rerank.q.teachers import screen
+    _print(screen(cfg))
+
+
+def cmd_qext(cfg, args):
+    from rerank.models.backbone import pick_device
+    from rerank.q.train import stage_extensions
+    _print(stage_extensions(cfg, _q_backbone(cfg, args.backbone), pick_device()))
+
+
+def cmd_qreport(cfg, args):
+    from rerank.q.report import build
+    tag = args.backbone if args.backbone != "auto" else json.loads((cfg.work / "q" / "pick.json").read_text())["pick"]
+    res = build(cfg, tag)
+    print((cfg.work / "q" / tag / "report" / "tables.md").read_text())
+    _print(res["tests"])
+
+
 def cmd_densemine(cfg, args):
     from rerank.data import dense
     _print(dense.mine(cfg, args.split, args.model, args.depth, args.limit_queries, args.limit_passages))
@@ -307,6 +355,19 @@ def main(argv=None) -> None:
     s.set_defaults(fn=cmd_gate)
     sub.add_parser("seldev", help="selection split from MS MARCO dev queries no backbone trained on").set_defaults(
         fn=cmd_seldev)
+    s = sub.add_parser("qpick", help="LayaRanker-Q stage 0: raw seldev MRR@10 of each cached reranker; pick the best")
+    s.set_defaults(fn=cmd_qpick)
+    s = sub.add_parser("qheads", help="LayaRanker-Q stage 1: labels-only heads (3 arms x 3 seeds), select, export")
+    s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qheads)
+    s = sub.add_parser("qteach", help="score a split with a Laya teacher in its native typed-question format")
+    s.add_argument("name", choices=("laya", "laya-typed")); s.add_argument("splits", nargs="+")
+    s.add_argument("--batch-size", type=int, default=64); s.add_argument("--limit", type=int)
+    s.set_defaults(fn=cmd_qteach)
+    s = sub.add_parser("qscreen", help="teacher eligibility on calib/seldev"); s.set_defaults(fn=cmd_qscreen)
+    s = sub.add_parser("qext", help="LayaRanker-Q stages 2-3: distillation, RLCD and matched continuations")
+    s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
+    s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")
+    s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qreport)
     s = sub.add_parser("qtrain", help="LayaRanker-Q training sample: N train58 queries x up to P pairs")
     s.add_argument("--n", type=int, default=12000); s.add_argument("--pairs", type=int, default=32)
     s.add_argument("--seed", type=int, default=13); s.set_defaults(fn=cmd_qtrain)

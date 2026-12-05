@@ -1,0 +1,108 @@
+"""QHead: the decision head over a frozen reranker's pairs.
+
+Input per pool: vectors h_i [N, H], raw scores r_i [N], valid mask. Output per pool: slope alpha > 0, shift beta,
+the set logit (answerability), and optional conditional grade logits per passage.
+
+    b_i  = sigmoid(alpha * r_i + beta)                  auxiliary independent Bernoulli model
+    u    = 1 - prod_j (1 - b_j)                          P(nonempty) under that model
+    a    = sigmoid(set logit)        (hurdle arms)      P(pool holds a relevant passage)
+    p_i  = a * b_i / u                                   marginal relevance, <= a, same order as r_i
+
+Variants
+- attn_hurdle  [SET] + one candidate-attention block (no position embeddings), hurdle outputs
+- attn_indep   same block, no hurdle: a := u, p_i := b_i
+- ffn_hurdle   the same block with attention replaced by a parameter-matched FFN (each passage alone);
+               the pool summary is the masked mean of the passage outputs (plus a learned [SET] vector)
+
+Ranking never changes: alpha > 0, so b_i, p_i are increasing in r_i within a pool.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from rerank.models.head import CandidateBlock
+
+VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle")
+
+
+def softplus_inv(x: float) -> float:
+    return x + math.log(-math.expm1(-x))
+
+
+def log1mexp(x: torch.Tensor) -> torch.Tensor:
+    """log(1 - exp(x)) for x <= 0, stable on both sides of -ln 2."""
+    x = x.clamp(max=-1e-12)
+    return torch.where(x > -math.log(2), torch.log(-torch.expm1(x)), torch.log1p(-torch.exp(x)))
+
+
+class QHead(nn.Module):
+    def __init__(self, in_dim: int, variant: str, width: int = 256, heads: int = 4, ff_width: int = 1024,
+                 dropout: float = 0.1, grades: bool = True) -> None:
+        super().__init__()
+        if variant not in VARIANTS:
+            raise ValueError(f"variant must be one of {VARIANTS}")
+        self.variant = variant
+        self.hurdle = variant != "attn_indep"
+        self.proj = nn.Linear(in_dim + 1, width)                 # h_i plus the standardised raw score
+        self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant != "ffn_hurdle")
+        self.norm = nn.LayerNorm(width)
+        self.set_vec = nn.Parameter(torch.randn(width) * 0.02)
+        self.pool_out = nn.Linear(width + 1, 3)                  # [alpha_raw, beta, set_logit] from [SET] + log n
+        nn.init.zeros_(self.pool_out.weight)
+        self.grade_out = nn.Linear(width, 2) if grades else None # logits of d_i = P(g=1|g<2), e_i = P(g=3|g>=2)
+        self.register_buffer("r_mean", torch.zeros(()))
+        self.register_buffer("r_std", torch.ones(()))
+
+    def init_from(self, alpha0: float, beta0: float, pool_rate: float, r_mean: float, r_std: float) -> None:
+        """Start at a global Platt fit (alpha0, beta0) and the observed pool-positive rate."""
+        p = min(max(pool_rate, 1e-3), 1 - 1e-3)
+        with torch.no_grad():
+            self.pool_out.bias.copy_(torch.tensor([softplus_inv(max(alpha0, 1e-3)), beta0, math.log(p / (1 - p))]))
+            self.r_mean.fill_(r_mean)
+            self.r_std.fill_(max(r_std, 1e-6))
+
+    def forward(self, feats: torch.Tensor, r: torch.Tensor, valid: torch.Tensor) -> dict:
+        """feats [B, N, H], r [B, N], valid [B, N] bool -> dict of pool and passage outputs."""
+        if not bool(valid.any(1).all()):
+            raise ValueError("every pool needs at least one valid candidate")
+        rz = ((r - self.r_mean) / self.r_std).masked_fill(~valid, 0.0)
+        x = self.proj(torch.cat([feats, rz.unsqueeze(-1)], -1))
+        n = x.shape[1]
+        if self.variant == "ffn_hurdle":
+            out = self.norm(self.block(x, valid))
+            w = valid.unsqueeze(-1).to(out.dtype)
+            pool = (out * w).sum(1) / w.sum(1).clamp(min=1) + self.set_vec
+        else:
+            x = torch.cat([x, self.set_vec.expand(x.shape[0], 1, -1)], 1)
+            v = torch.cat([valid, valid.new_ones(valid.shape[0], 1)], 1)
+            out = self.norm(self.block(x, v))
+            pool, out = out[:, n], out[:, :n]
+        n_valid = valid.sum(1, keepdim=True).to(pool.dtype)
+        po = self.pool_out(torch.cat([pool, torch.log(n_valid)], -1))
+        alpha = F.softplus(po[:, 0])
+        beta = po[:, 1]
+        res = {"alpha": alpha, "beta": beta, "set_logit": po[:, 2], "valid": valid, "r": r}
+        res["z"] = alpha[:, None] * r + beta[:, None]           # auxiliary logit per passage
+        if self.grade_out is not None:
+            res["grade_logits"] = self.grade_out(out)
+        return res
+
+
+def hurdle_terms(z: torch.Tensor, set_logit: torch.Tensor | None, valid: torch.Tensor) -> dict:
+    """Log-space quantities of the hurdle distribution. set_logit None = independent arm (a := u)."""
+    logb = F.logsigmoid(z).masked_fill(~valid, 0.0)
+    log1mb = F.logsigmoid(-z).masked_fill(~valid, 0.0)
+    log_empty_ind = log1mb.sum(1)                                # log prod (1 - b_j)
+    log_u = log1mexp(log_empty_ind)
+    if set_logit is None:
+        log_a, log_1ma = log_u, log_empty_ind
+    else:
+        log_a, log_1ma = F.logsigmoid(set_logit), F.logsigmoid(-set_logit)
+    log_p = (log_a - log_u)[:, None] + logb                      # log p_i = log a + log b_i - log u
+    return {"logb": logb, "log_u": log_u, "log_a": log_a, "log_1ma": log_1ma, "log_p": log_p,
+            "log_1mp": log1mexp(log_p.clamp(max=-1e-9))}

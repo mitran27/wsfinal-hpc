@@ -1,0 +1,325 @@
+"""Train, select and export LayaRanker-Q heads on a frozen reranker's feature cache (proposal sections 3-5).
+
+Layout: work/q/<backbone tag>/<model tag>/{head.pt, meta.json, <split>.npz}
+    labels-<variant>-s<seed>      stage 1, three variants x three seeds, lr chosen on seldev
+    distill-s<seed>, cont-s<seed> stage 2 from labels-attn_hurdle, and its equally long labels-only continuation
+    rlcd-s<seed>, rcont-s<seed>   stage 3 from the gate's choice, and its deterministic proper-score continuation
+Selection: seldev query-macro passage Brier after the calib-fitted post-hoc intercepts (judged positives vs the rest of
+the pool), decision F1 as the tiebreak; the untrained starting point is a candidate. Ranking is never touched: exports carry the raw r_i the frozen reranker produced.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from rerank.config import Config
+from rerank.q import decide
+from rerank.q.head import QHead, hurdle_terms
+from rerank.q.losses import SOFT, brier_terms, objective, targets
+from rerank.q.store import Cache, TrainSampler, write_json
+
+SEEDS = (13, 14, 15)
+LRS = (1e-4, 3e-4)
+STEPS = {"labels": 3000, "distill": 2000, "cont": 2000, "rlcd": 1000, "rcont": 1000}
+EVAL_AT = {50, 100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000}   # dense early: CPU preflight overfit after ~100 steps
+EVAL_EVERY = 0                                    # > 0 replaces EVAL_AT with a fixed interval (smoke runs)
+WEIGHT_DECAY = 0.05
+QUERIES_PER_STEP = 64
+SIGMA, K_SAMPLES, KL_W = 0.15, 4, 0.1
+EVAL_SPLITS = ("seldev", "calib", "val", "dev", "dl19", "dl20")
+THRESH = {"dl19": 2, "dl20": 2}
+if __import__("os").environ.get("RERANK_Q_SMOKE"):          # CPU preflight: tiny runs, same code path
+    SEEDS, LRS, EVAL_EVERY, QUERIES_PER_STEP = (13, 14), (1e-3,), 20, 16
+    STEPS = {k: 40 for k in STEPS}
+
+
+def qdir(cfg: Config, tag: str) -> Path:
+    return cfg.work / "q" / tag
+
+
+# ---------------------------------------------------------------- forward over pools
+@torch.no_grad()
+def head_outputs(head: QHead, cache: Cache, pools, device, bs: int = 128) -> dict:
+    head.eval()
+    z, sl, gl = [], [], []
+    for i in range(0, len(pools), bs):
+        b = cache.batch(pools[i:i + bs], device)
+        o = head(b["feats"], b["r"], b["valid"])
+        for j, p in enumerate(b["pools"]):
+            n = len(p.rows)
+            z.append(o["z"][j, :n].float().cpu().numpy())
+            if o.get("grade_logits") is not None:
+                gl.append(o["grade_logits"][j, :n].float().cpu().numpy())
+        sl.append(o["set_logit"].float().cpu().numpy())
+    return {"z": z, "set_logit": np.concatenate(sl), "glog": gl}
+
+
+def to_export(cache: Cache, pools, outs: dict, meta: dict) -> decide.Export:
+    offs = np.cumsum([0] + [len(p.rows) for p in pools])
+    rows = np.concatenate([p.rows for p in pools])
+    return decide.Export(meta, np.array([p.qid for p in pools]), np.array([p.kind for p in pools]), offs,
+                         np.array(cache.pids)[rows], cache.r[rows], np.concatenate(outs["z"]),
+                         cache.grades[rows], outs["set_logit"], np.concatenate(outs["glog"]) if outs["glog"] else None)
+
+
+def save_export(ex: decide.Export, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrs = dict(meta=json.dumps(ex.meta), qid=ex.qid, kind=ex.kind, offs=ex.offs, pid=ex.pid, r=ex.r, z=ex.z,
+                grade=ex.grade, set_logit=ex.set_logit)
+    if ex.glog is not None:
+        arrs["glog"] = ex.glog
+    np.savez(path, **arrs)
+
+
+def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cache | None = None) -> tuple[float, float]:
+    """(query-macro passage Brier, mean set F1 of the expected-utility policy) on seldev ordinary pools, after the
+    post-hoc intercepts fitted on calib (weak negatives at 0.2 shift raw odds by design; the intercepts undo it)."""
+    from rerank.decision import set_scores
+    db = da = 0.0
+    if calib is not None:
+        cp = calib.eval_pools() + calib.counterfactual_pools(threshold=1)
+        icp = decide.fit_intercepts(to_export(calib, cp, head_outputs(head, calib, cp, device), {}), hurdle)
+        db, da = icp["delta_b"], icp["delta_a"]
+    pools = seldev.eval_pools()
+    ex = to_export(seldev, pools, head_outputs(head, seldev, pools, device), {})
+    briers, f1s = [], []
+    for i, sl in ex.pools():
+        d = decide.decide_pool(ex, i, sl, hurdle, db, da, None)
+        y = (ex.grade[sl] >= 1).astype(float)
+        briers.append(float(np.mean((d["p"] - y) ** 2)))
+        ret = list(d["order"][:d["k"]])
+        f1s.append(set_scores(ret, set(np.flatnonzero(y)))["f1"])
+    return float(np.mean(briers)), float(np.mean(f1s))
+
+
+# ---------------------------------------------------------------- one training run
+def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, seed: int, steps: int,
+        extra: dict | None = None, ref: QHead | None = None, log=print, calib: Cache | None = None) -> dict:
+    torch.manual_seed(seed)
+    sampler = TrainSampler(train, seed=seed)
+    opt = torch.optim.AdamW([p for p in head.parameters() if p.requires_grad], lr=lr, weight_decay=WEIGHT_DECAY)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 100))
+    hurdle = head.hurdle
+    br0, f10 = selection_score(head, seldev, device, hurdle, calib)          # the starting point is a candidate too
+    best = {"key": (br0, f10), "state": copy.deepcopy(head.state_dict()), "step": 0}
+    hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10}]
+    log(json.dumps(hist[-1]))
+    teacher = mode in ("distill",) or (mode in ("rlcd", "rcont") and extra is not None)
+    for step in range(1, steps + 1):
+        head.train()
+        batch = train.batch(sampler.pools(QUERIES_PER_STEP), device, extra)
+        out = head(batch["feats"], batch["r"], batch["valid"])
+        loss, logs, h, t = objective(out, batch, 1, hurdle, teacher=teacher)
+        if mode in ("rlcd", "rcont"):
+            y_eff, w_eff = t["y"], t["w"]
+            if extra is not None:
+                tt = batch["t_rel"].float()
+                has = ~torch.isnan(tt) & batch["valid"] & (t["y"] == 0)
+                y_eff = torch.where(has, torch.nan_to_num(tt), y_eff)
+                w_eff = torch.where(has, torch.full_like(w_eff, SOFT), w_eff)
+            tt_ = dict(t, y=y_eff, w=w_eff)
+            if mode == "rcont":                                   # deterministic proper-score continuation
+                loss = loss - brier_terms(h, tt_, batch["valid"]).mean()
+            else:                                                 # RLCD: Gaussian policy on (beta, set logit)
+                mu_b, mu_s = out["beta"], out["set_logit"]
+                with torch.no_grad():
+                    o0 = ref(batch["feats"], batch["r"], batch["valid"])
+                rewards, logps = [], []
+                for _ in range(K_SAMPLES):
+                    eb = torch.randn_like(mu_b) * SIGMA
+                    es = torch.randn_like(mu_s) * SIGMA
+                    xb, xs = (mu_b + eb).detach(), (mu_s + es).detach()
+                    with torch.no_grad():
+                        z = out["alpha"].detach()[:, None] * batch["r"] + xb[:, None]
+                        hh = hurdle_terms(z, xs if hurdle else None, batch["valid"])
+                        rewards.append(brier_terms(hh, tt_, batch["valid"]))
+                    logps.append(-((xb - mu_b) ** 2 + (xs - mu_s) ** 2) / (2 * SIGMA ** 2))
+                R = torch.stack(rewards)                          # [K, B]
+                base = (R.sum(0, keepdim=True) - R) / (K_SAMPLES - 1)  # leave-one-sample-out baseline
+                rl = -((R - base).detach() * torch.stack(logps)).mean()
+                kl = (((mu_b - o0["beta"]) ** 2 + (mu_s - o0["set_logit"]) ** 2) / (2 * SIGMA ** 2)).mean()
+                loss = loss + rl + KL_W * kl
+                logs.update(rl=float(rl), kl=float(kl), reward=float(R.mean()))
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if (step % EVAL_EVERY == 0 if EVAL_EVERY else step in EVAL_AT) or step == steps:
+            br, f1 = selection_score(head, seldev, device, hurdle, calib)
+            hist.append({"step": step, "loss": float(loss), **logs, "seldev_brier": br, "seldev_f1": f1})
+            log(json.dumps(hist[-1]))
+            if (round(br, 6), -f1) < (round(best["key"][0], 6), -best["key"][1]):
+                best = {"key": (br, f1), "state": copy.deepcopy(head.state_dict()), "step": step}
+    head.load_state_dict(best["state"])
+    return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist}
+
+
+# ---------------------------------------------------------------- init, export
+def global_platt(train: Cache) -> tuple[float, float]:
+    y = (train.grades >= 1).astype(float)
+    return decide.fit_platt_raw(train.r, y)
+
+
+def new_head(train: Cache, variant: str, seed: int, init: dict) -> QHead:
+    torch.manual_seed(seed)
+    h = QHead(train.dim, variant)
+    h.init_from(init["alpha0"], init["beta0"], init["pool_rate"], init["r_mean"], init["r_std"])
+    return h
+
+
+def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict, device, meta: dict) -> None:
+    out = qdir(cfg, tag) / model_tag
+    for split, cache in caches.items():
+        if split == "qtrain":
+            continue
+        pools = cache.eval_pools()
+        if split == "calib":
+            pools += cache.counterfactual_pools(threshold=1)
+        if split in ("dl19", "dl20"):
+            pools += cache.dl_subpools(threshold=2)
+        ex = to_export(cache, pools, head_outputs(head, cache, pools, device), meta | {"split": split})
+        save_export(ex, out / f"{split}.npz")
+    torch.save({"state_dict": head.state_dict(), "variant": head.variant, "in_dim": caches["qtrain"].dim}, out / "head.pt")
+    write_json(out / "meta.json", meta)
+
+
+def load_caches(cfg: Config, tag: str, device) -> dict:
+    root = cfg.work / "features" / tag
+    caches = {}
+    for s in ("qtrain",) + EVAL_SPLITS:
+        if (root / s / "scores.npy").exists():
+            caches[s] = Cache(root / s, device if s == "qtrain" else None)
+    missing = [s for s in ("qtrain", "seldev", "calib") if s not in caches]
+    if missing:
+        raise FileNotFoundError(f"{root}: missing cached splits {missing}")
+    return caches
+
+
+# ---------------------------------------------------------------- stages
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle")) -> dict:
+    caches = load_caches(cfg, tag, device)
+    tr = caches["qtrain"]
+    a0, b0 = global_platt(tr)
+    pool_rate = float(np.mean([(tr.grades[rows] >= 1).any() for rows in tr.by_qid.values()]))
+    init = {"alpha0": a0, "beta0": b0, "pool_rate": pool_rate, "r_mean": float(tr.r.mean()), "r_std": float(tr.r.std())}
+    write_json(qdir(cfg, tag) / "init.json", init)
+    summary = {}
+    for v in variants:
+        for seed in SEEDS:
+            best = None
+            for lr in LRS:
+                head = new_head(tr, v, seed, init).to(device)
+                res = run(head, tr, caches["seldev"], device, "labels", lr, seed, STEPS["labels"], calib=caches["calib"],
+                          log=lambda s: print(f"[{tag} labels-{v}-s{seed} lr={lr}] {s}", flush=True))
+                key = (round(res["seldev_brier"], 6), -res["seldev_f1"])
+                if best is None or key < best[0]:
+                    best = (key, lr, res, copy.deepcopy(head.state_dict()))
+            _, lr, res, state = best
+            head = new_head(tr, v, seed, init).to(device)
+            head.load_state_dict(state)
+            mt = f"labels-{v}-s{seed}"
+            meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": v != "attn_indep", "seed": seed, "lr": lr,
+                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+            export_all(cfg, tag, mt, head, caches, device, meta)
+            write_json(qdir(cfg, tag) / mt / "history.json", res["history"])
+            summary[mt] = meta
+    write_json(qdir(cfg, tag) / "labels_summary.json", summary)
+    return summary
+
+
+def _load_head(cfg, tag, mt, train, device) -> tuple[QHead, dict]:
+    ck = torch.load(qdir(cfg, tag) / mt / "head.pt", map_location="cpu")
+    h = QHead(ck["in_dim"], ck["variant"])
+    h.load_state_dict(ck["state_dict"])
+    return h.to(device), json.loads((qdir(cfg, tag) / mt / "meta.json").read_text())
+
+
+def _gate(new: list[dict], base: list[dict], tol_brier: float = 0.0005, tol_f1: float = 0.002) -> dict:
+    nb, bb = np.mean([m["seldev_brier"] for m in new]), np.mean([m["seldev_brier"] for m in base])
+    nf, bf = np.mean([m["seldev_f1"] for m in new]), np.mean([m["seldev_f1"] for m in base])
+    passed = bool((nb < bb and nf >= bf - tol_f1) or (nf > bf and nb <= bb + tol_brier))
+    return {"brier_new": nb, "brier_base": bb, "f1_new": nf, "f1_base": bf, "pass": passed}
+
+
+def stage_extensions(cfg: Config, tag: str, device) -> dict:
+    """Distillation vs continuation, then RLCD vs continuation, all from labels-attn_hurdle per seed."""
+    from rerank.q import teachers as T
+    caches = load_caches(cfg, tag, device)
+    tr = caches["qtrain"]
+    tgt = T.targets(cfg, "qtrain")
+    extra = None
+    if tgt is not None:
+        if list(tgt["pid"]) != list(tr.pids):
+            raise ValueError("teacher rows do not line up with the qtrain cache")
+        extra = {"t_rel": tgt["t_rel"], "t_grade": tgt["t_grade"]}
+    report = {"teachers": tgt["teachers"] if tgt else []}
+    metas = {"distill": [], "cont": []}
+    for seed in SEEDS:
+        for mode in (["distill"] if extra is not None else []) + ["cont"]:
+            head, m0 = _load_head(cfg, tag, f"labels-attn_hurdle-s{seed}", tr, device)
+            res = run(head, tr, caches["seldev"], device, "distill" if mode == "distill" else "labels", m0["lr"], seed,
+                      STEPS[mode], extra if mode == "distill" else None, calib=caches["calib"],
+                      log=lambda s: print(f"[{tag} {mode}-s{seed}] {s}", flush=True))
+            mt = f"{mode}-s{seed}"
+            meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
+                    "stage": mode, "start": f"labels-attn_hurdle-s{seed}", "teachers": report["teachers"],
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+            export_all(cfg, tag, mt, head, caches, device, meta)
+            metas[mode].append(meta)
+    gate = _gate(metas["distill"], metas["cont"]) if metas["distill"] else {"pass": False, "reason": "no eligible teacher"}
+    report["distill_gate"] = gate
+    start = "distill" if gate["pass"] else "labels-attn_hurdle"
+    report["rlcd_start"] = start
+    metas.update(rlcd=[], rcont=[])
+    for seed in SEEDS:
+        for mode in ("rlcd", "rcont"):
+            mt0 = f"distill-s{seed}" if start == "distill" else f"labels-attn_hurdle-s{seed}"
+            head, m0 = _load_head(cfg, tag, mt0, tr, device)
+            ref = copy.deepcopy(head).eval()
+            for p in ref.parameters():
+                p.requires_grad_(False)
+            ex = extra if start == "distill" else None
+            res = run(head, tr, caches["seldev"], device, mode, m0["lr"], seed, STEPS[mode], ex, ref=ref, calib=caches["calib"],
+                      log=lambda s: print(f"[{tag} {mode}-s{seed}] {s}", flush=True))
+            mt = f"{mode}-s{seed}"
+            meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
+                    "stage": mode, "start": mt0, "sigma": SIGMA, "samples": K_SAMPLES, "kl": KL_W,
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+            export_all(cfg, tag, mt, head, caches, device, meta)
+            metas[mode].append(meta)
+    report["rlcd_gate"] = _gate(metas["rlcd"], metas["rcont"])
+    write_json(qdir(cfg, tag) / "extensions.json", report)
+    return report
+
+
+def pick_backbone(cfg: Config) -> dict:
+    """Stage 0 screen: raw seldev MRR@10 of every cached frozen reranker; highest wins (throughput recorded)."""
+    from rerank.data import io
+    from rerank.data.splits import split_spec
+    from rerank.eval import metrics
+    spec = split_spec(cfg, "seldev")
+    qrels = spec.qrels()
+    out = {}
+    for d in sorted((cfg.work / "features").glob("*/seldev/scores.npy")):
+        tag = d.parent.parent.name
+        run_path = cfg.runs_dir / f"raw-{tag}.seldev.run"
+        if not run_path.exists():
+            continue
+        pq = metrics.per_query(io.read_run(run_path), qrels, spec.threshold)
+        meta = json.loads((d.parent / "meta.json").read_text())
+        out[tag] = {"mrr@10": float(np.mean([v["mrr@10"] for v in pq.values()])), "queries": len(pq),
+                    "pairs_per_second": round(meta["pairs"] / max(meta["seconds"], 1e-9), 1),
+                    "has_qtrain": (d.parent.parent / "qtrain" / "scores.npy").exists()}
+    ready = {k: v for k, v in out.items() if v["has_qtrain"]}
+    pick = max(ready, key=lambda k: (ready[k]["mrr@10"], ready[k]["pairs_per_second"])) if ready else None
+    res = {"backbones": out, "pick": pick}
+    write_json(cfg.work / "q" / "pick.json", res)
+    return res

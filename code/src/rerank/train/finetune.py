@@ -45,9 +45,9 @@ from rerank.data import io
 from rerank.data.groups import sample_group
 from rerank.data.splits import split_spec
 from rerank.eval import metrics
-from rerank.models.backbone import PairEncoder, load_backbone, pick_device, pick_dtype
+from rerank.models.backbone import PairEncoder, load_backbone, make_pair_encoder, pick_device, pick_dtype
 from rerank.models.head import Reranker
-from rerank.models.lora import add_lora, load_lora, lora_state_dict
+from rerank.models.lora import DEFAULT_TARGETS, add_lora, load_lora, lora_state_dict
 from rerank.train import losses, teacher
 from rerank.train.trainer import seed_everything
 
@@ -91,14 +91,15 @@ def finetune(cfg: Config, variant: str = "candidate", seed: int | None = None,
             dtype = torch.bfloat16      # fp16 training without loss scaling is fragile
         if f.full_ft:
             dtype = torch.float32       # full fine-tuning keeps fp32 master weights; compute runs in bf16 (below)
-        encoder = PairEncoder(load_backbone(bb), bb.max_length, bb.max_query_tokens, device, dtype)
+        encoder = make_pair_encoder(bb, device, dtype)
     device = encoder.device
     if f.full_ft:
         encoder.model.requires_grad_(True)
         if device.type == "cuda":
             encoder.amp_dtype = torch.bfloat16
     else:
-        add_lora(encoder.model, f.lora_rank, f.lora_alpha, f.lora_dropout)
+        add_lora(encoder.model, f.lora_rank, f.lora_alpha, f.lora_dropout,
+                 targets=getattr(encoder, "lora_targets", DEFAULT_TARGETS))
     encoder.model.to(device)
     if f.grad_checkpointing:
         kwargs = {"use_reentrant": False}
