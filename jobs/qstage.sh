@@ -4,6 +4,8 @@
 #            ffn_hurdle, attn_hurdle_b2, attn_hurdle_score) x 5 seeds x 2 lrs, selected on seldev -> out/q1-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh teach [splits]             Laya + Laya Typed teachers (default: qtrain calib seldev) -> out/qt-<teacher>
 #   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations -> out/q2-<backbone>[-qtrain58]
+# Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
+# if a job fails or times out, run the same command again and it continues where it stopped.
 # backbone: ettin400 | ettin150 | ettin1b | qwen06 | qwen4b | qwen8b   (seldev screen picked ettin400: raw MRR@10 0.670)
 source "$(dirname "$0")/env.sh"
 feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo ettin-reranker-150m-v1-L512;;

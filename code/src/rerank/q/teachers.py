@@ -43,6 +43,7 @@ SCORE = {"type": "score",
                       "related: the passage seems related to the query but does not answer it",
                       "highly relevant: the passage has some answer for the query, but it may be unclear",
                       "perfectly relevant: the passage is dedicated to the query and contains the exact answer"]}
+CKPT_EVERY = 500                                                     # batches between scoring checkpoints
 FILES = ["rl_agent_config.json", "model.safetensors", "encoder/config.json", "tokenizer/*"]
 
 
@@ -123,21 +124,38 @@ def score_split(cfg: Config, teacher: LayaTeacher, split: str, batch_size: int =
     flat = [(q, c) for q, cs in cands.items() for c in cs]
     queries = split_spec(cfg, split).queries()
     passages = io.load_collection(cfg.data.collection, {c.pid for _, c in flat})
+    out = cfg.work / "teachers" / teacher.name / f"{split}.npz"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if limit is None and out.exists() and out.with_suffix(".json").exists() \
+            and json.loads(out.with_suffix(".json").read_text()).get("pairs") == len(flat):
+        print(f"[teacher {teacher.name} {split}] already scored, skipping", flush=True)
+        return out
+    part = out.with_name(f"{split}.partial.npz")
+    key = {"pairs": len(flat), "batch_size": batch_size}
     p_rel = np.zeros(len(flat), dtype=np.float32)
     grades = np.zeros((len(flat), 4), dtype=np.float32)
+    first = 0
+    if limit is None and part.exists():
+        z = np.load(part)
+        if int(z["pairs"]) == len(flat) and int(z["batch_size"]) == batch_size:   # continue where it stopped
+            p_rel, grades, first = z["p_rel"].copy(), z["grades"].copy(), int(z["next"])
+            print(f"[teacher {teacher.name} {split}] resuming at pair {first:,}/{len(flat):,}", flush=True)
     order = sorted(range(len(flat)), key=lambda i: len(passages[flat[i][1].pid]))
     start = time.time()
-    for b in range(0, len(order), batch_size):
+    for b in range(first, len(order), batch_size):
         idx = order[b:b + batch_size]
         pr, gr = teacher.score([queries[flat[i][0]] for i in idx], [passages[flat[i][1].pid] for i in idx])
         p_rel[idx], grades[idx] = pr, gr
         if (b // batch_size) % 200 == 0:
             print(f"[teacher {teacher.name} {split}] {b + len(idx):,}/{len(flat):,} ({time.time() - start:.0f}s)", flush=True)
-    out = cfg.work / "teachers" / teacher.name / f"{split}.npz"
-    out.parent.mkdir(parents=True, exist_ok=True)
+        if limit is None and (b // batch_size) % CKPT_EVERY == CKPT_EVERY - 1:             # checkpoint (atomic rename)
+            tmp = out.with_name(f"{split}.partial.tmp.npz")
+            np.savez(tmp, p_rel=p_rel, grades=grades, next=b + batch_size, **key)
+            tmp.replace(part)
     np.savez(out, p_rel=p_rel, grades=grades, qid=np.array([q for q, _ in flat]), pid=np.array([c.pid for _, c in flat]),
              grade=np.array([c.grade for _, c in flat]))
     (out.with_suffix(".json")).write_text(json.dumps({"pairs": len(flat), "seconds": round(time.time() - start, 1)}))
+    part.unlink(missing_ok=True)
     return out
 
 

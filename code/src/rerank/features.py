@@ -56,15 +56,32 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
 
     out = cfg.feature_dir / split
     out.mkdir(parents=True, exist_ok=True)
-    tmp = out / "vectors.partial.npy"
-    vectors = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float16,
-                                        shape=(len(flat), encoder.hidden_size))
-    scores = np.zeros(len(flat), dtype=np.float32)
+    meta_path = out / "meta.json"
+    if limit is None and meta_path.exists() and (out / "vectors.npy").exists():
+        done = json.loads(meta_path.read_text())
+        if done.get("pairs") == len(flat) and done.get("backbone") == cfg.backbone.tag:
+            print(f"[encode {split}] already cached ({len(flat):,} pairs), skipping", flush=True)
+            return out
+    tmp, tmp_scores, prog = out / "vectors.partial.npy", out / "scores.partial.npy", out / "progress.json"
+    bs = cfg.backbone.batch_size
+    key = {"pairs": len(flat), "batch_size": bs, "backbone": cfg.backbone.tag, "hidden": encoder.hidden_size}
+    first = 0
+    if limit is None and tmp.exists() and tmp_scores.exists() and prog.exists():
+        p = json.loads(prog.read_text())
+        if {k: p.get(k) for k in key} == key:                       # same job: continue where it stopped
+            first = p["next"]
+    if first:
+        vectors = np.lib.format.open_memmap(tmp, mode="r+")
+        scores = np.load(tmp_scores)
+        print(f"[encode {split}] resuming at pair {first:,}/{len(flat):,}", flush=True)
+    else:
+        vectors = np.lib.format.open_memmap(tmp, mode="w+", dtype=np.float16,
+                                            shape=(len(flat), encoder.hidden_size))
+        scores = np.zeros(len(flat), dtype=np.float32)
     # Encode in length order to minimise padding; write back in file order.
     order = sorted(range(len(flat)), key=lambda i: len(passages[flat[i][1].pid]))
-    bs = cfg.backbone.batch_size
     start = time.time()
-    for b in range(0, len(order), bs):
+    for b in range(first, len(order), bs):
         idx = order[b: b + bs]
         qs = [queries[flat[i][0]] for i in idx]
         ps = [passages[flat[i][1].pid] for i in idx]
@@ -77,9 +94,15 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
         if (b // bs) % 200 == 0:
             print(f"[encode {split}] {b + len(idx):,}/{len(flat):,} pairs "
                   f"({time.time() - start:.0f}s)", flush=True)
+        if limit is None and (b // bs) % CKPT_EVERY == CKPT_EVERY - 1:              # checkpoint: vectors, scores, then the marker
+            vectors.flush()
+            np.save(tmp_scores, scores)
+            prog.write_text(json.dumps(key | {"next": b + bs}))
     vectors.flush()
     del vectors
     tmp.replace(out / "vectors.npy")
+    tmp_scores.unlink(missing_ok=True)
+    prog.unlink(missing_ok=True)
     io.write_candidates(candidates, out / "pairs.tsv")
     if frozen:
         np.save(out / "scores.npy", scores)
@@ -90,6 +113,7 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
     return out
 
 
+CKPT_EVERY = 1000                                                    # batches between encode checkpoints
 FROZEN_KINDS = ("qwen-reranker", "st-crossencoder")
 
 

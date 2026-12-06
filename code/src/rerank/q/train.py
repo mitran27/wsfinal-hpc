@@ -194,6 +194,16 @@ def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict,
     write_json(out / "meta.json", meta)
 
 
+def _finished(cfg: Config, tag: str, mt: str, caches: dict) -> dict | None:
+    """Meta of a model already trained and exported by an earlier (interrupted) run of the same stage, else None."""
+    d = qdir(cfg, tag) / mt
+    need = [d / "meta.json", d / "head.pt"] + [d / f"{s}.npz" for s in caches if s != "qtrain"]
+    if all(f.exists() for f in need):
+        print(f"[{tag} {mt}] already done, skipping (resume)", flush=True)
+        return json.loads((d / "meta.json").read_text())
+    return None
+
+
 def load_caches(cfg: Config, tag: str, device) -> dict:
     root = cfg.work / "features" / tag
     caches = {}
@@ -217,6 +227,10 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
     summary = {}
     for v in variants:
         for seed in SEEDS:
+            done = _finished(cfg, tag, f"labels-{v}-s{seed}", caches)
+            if done is not None:
+                summary[done["model"]] = done
+                continue
             best = None
             for lr in LRS:
                 head = new_head(tr, v, seed, init).to(device)
@@ -267,6 +281,10 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
     metas = {"distill": [], "cont": []}
     for seed in SEEDS:
         for mode in (["distill"] if extra is not None else []) + ["cont"]:
+            done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
+            if done is not None:
+                metas[mode].append(done)
+                continue
             head, m0 = _load_head(cfg, tag, f"labels-attn_hurdle-s{seed}", tr, device)
             res = run(head, tr, caches["seldev"], device, "distill" if mode == "distill" else "labels", m0["lr"], seed,
                       STEPS[mode], extra if mode == "distill" else None, calib=caches["calib"],
@@ -284,6 +302,10 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
     metas.update(rlcd=[], rcont=[])
     for seed in SEEDS:
         for mode in ("rlcd", "rcont"):
+            done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
+            if done is not None and done.get("start") == (f"distill-s{seed}" if start == "distill" else f"labels-attn_hurdle-s{seed}"):
+                metas[mode].append(done)
+                continue
             mt0 = f"distill-s{seed}" if start == "distill" else f"labels-attn_hurdle-s{seed}"
             head, m0 = _load_head(cfg, tag, mt0, tr, device)
             ref = copy.deepcopy(head).eval()
