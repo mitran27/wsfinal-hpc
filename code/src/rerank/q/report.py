@@ -8,7 +8,12 @@ source-calibrated (intercepts fitted on calib); cross-year DL fits are a separat
 Primary tests (labels-only, 3 seeds, seed-averaged per query, Holm over the two):
     T1  attn_hurdle vs ffn_hurdle, binary Brier on pooled DL19+DL20 judged pairs (source-calibrated)
     T2  attn_hurdle vs attn_indep, decision F1 (cap 10) on fully judged DL subpools (source-calibrated)
-Secondary (reported, outside the Holm family): A1 depth ablation, attn_hurdle_b2 vs attn_hurdle on the T1 metric.
+Secondary (reported, outside the Holm family): A1 depth ablation, attn_hurdle_b2 vs attn_hurdle on the T1 metric;
+A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style) on the T1 metric.
+Baselines from the literature (computed here, CPU): raw + Platt and raw + isotonic probabilities; best fixed k
+(chosen on calib) and oracle k for ranked list truncation (Meng et al., SIGIR 2024); reference-free abstention
+signals top score, top-1 minus top-2 margin and score spread (Gisserot-Boukhlef et al., 2024); split-conformal
+return sets at 90% / 95% target coverage fitted on calib (TRAQ-style); Murphy decomposition of the Brier score.
 """
 
 from __future__ import annotations
@@ -53,6 +58,36 @@ def ece(p, y, bins: int = 10) -> tuple[float, list]:
     return float(e), table
 
 
+def brier_decomposition(p, y, bins: int = 10) -> dict:
+    """Murphy (1973): Brier ~= reliability - resolution + uncertainty (binned; lower reliability, higher resolution = better)."""
+    p, y = np.asarray(p, float), np.asarray(y, float)
+    base = y.mean()
+    idx = np.minimum((p * bins).astype(int), bins - 1)
+    rel = res = 0.0
+    for b in range(bins):
+        sel = idx == b
+        if sel.any():
+            w = sel.mean()
+            rel += w * (p[sel].mean() - y[sel].mean()) ** 2
+            res += w * (y[sel].mean() - base) ** 2
+    return {"reliability": float(rel), "resolution": float(res), "uncertainty": float(base * (1 - base))}
+
+
+def fit_isotonic(x, y):
+    """Pool-adjacent-violators fit of P(y=1 | x), non-decreasing in x; returns a vectorised predictor."""
+    o = np.argsort(x, kind="stable")
+    xs, ys = np.asarray(x, float)[o], np.asarray(y, float)[o]
+    vals, wts, ends = [], [], []
+    for xi, yi in zip(xs, ys):
+        vals.append(yi); wts.append(1.0); ends.append(xi)
+        while len(vals) > 1 and vals[-2] > vals[-1]:
+            v = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / (wts[-2] + wts[-1])
+            wts[-2] += wts[-1]; vals[-2] = v; ends[-2] = ends[-1]
+            vals.pop(); wts.pop(); ends.pop()
+    ends, vals = np.array(ends), np.array(vals)
+    return lambda q: vals[np.minimum(np.searchsorted(ends, np.asarray(q, float), side="left"), len(vals) - 1)]
+
+
 def paired(diff: np.ndarray, seed: int = 13) -> dict:
     """Mean, bootstrap 95% CI and two-sided sign-flip permutation p of per-query differences."""
     rng = np.random.default_rng(seed)
@@ -77,7 +112,7 @@ def holm(ps: dict) -> dict:
 def evaluate(ex: decide.Export, hurdle: bool, db: float, da: float, t: float | None, thr: int) -> dict:
     """Per-query records for ordinary pools and DL subpools."""
     rec = defaultdict(dict)
-    pairs_p, pairs_y = [], []
+    pairs_p, pairs_y, pools_pa = [], [], []
     for i, sl in ex.pools():
         kind, q = str(ex.kind[i]), str(ex.qid[i])
         if kind in ("p0", "p1"):
@@ -92,6 +127,11 @@ def evaluate(ex: decide.Export, hurdle: bool, db: float, da: float, t: float | N
              "f1_top10": set_scores(list(d["order"][:decide.CAP]), rel)["f1"],
              "f1_best_nonempty": set_scores(list(d["order"][:d["k_best_nonempty"]]), rel)["f1"],
              "max_p": float(d["p"].max())}
+        rs = np.sort(ex.r[sl])[::-1]
+        r.update({"h_top": float(rs[0]), "h_margin": float(rs[0] - rs[1]) if len(rs) > 1 else float(rs[0]),
+                  "h_spread": float(rs[:10].std())})
+        if kind == "ord":
+            pools_pa.append((d["p"][d["order"]], y[d["order"]]))
         if d["k_t"] is not None:
             r["f1_thr"] = set_scores(list(d["order"][:d["k_t"]]), rel)["f1"]
         if kind == "ord":
@@ -100,7 +140,7 @@ def evaluate(ex: decide.Export, hurdle: bool, db: float, da: float, t: float | N
                 r["brier_judged"] = float(np.mean((d["p"][judged] - y[judged]) ** 2))
                 pairs_p += list(d["p"][judged]); pairs_y += list(y[judged])
         rec[kind][q] = r
-    return {"pools": dict(rec), "judged_p": np.array(pairs_p), "judged_y": np.array(pairs_y)}
+    return {"pools": dict(rec), "judged_p": np.array(pairs_p), "judged_y": np.array(pairs_y), "ord_pa": pools_pa}
 
 
 def summarize(ev: dict) -> dict:
@@ -114,13 +154,18 @@ def summarize(ev: dict) -> dict:
         conf = np.array([r["conf"] for r in qs.values()])
         f1 = np.array([r["f1_best_nonempty"] for r in qs.values()])
         for name, c in (("aurc_utility", conf), ("aurc_set_prob", np.array([r["a"] for r in qs.values()])),
-                        ("aurc_max_p", np.array([r["max_p"] for r in qs.values()]))):
+                        ("aurc_max_p", np.array([r["max_p"] for r in qs.values()])),
+                        ("aurc_h_top", np.array([r["h_top"] for r in qs.values()])),
+                        ("aurc_h_margin", np.array([r["h_margin"] for r in qs.values()])),
+                        ("aurc_h_spread", np.array([r["h_spread"] for r in qs.values()]))):
             order = np.argsort(-c, kind="stable")
             out[kind][name] = float(np.mean(np.cumsum(1 - f1[order]) / np.arange(1, len(f1) + 1)))
+
     if len(ev["judged_p"]):
         out["judged"] = {"brier": float(np.mean((ev["judged_p"] - ev["judged_y"]) ** 2)),
                          "ece": ece(ev["judged_p"], ev["judged_y"])[0], "pairs": int(len(ev["judged_p"])),
-                         "auc": auroc(ev["judged_p"], ev["judged_y"])}
+                         "auc": auroc(ev["judged_p"], ev["judged_y"]),
+                         **brier_decomposition(ev["judged_p"], ev["judged_y"])}
     return out
 
 
@@ -135,6 +180,54 @@ def models(root: Path) -> dict:
 
 def platt_export(ex: decide.Export, A: float, B: float) -> decide.Export:
     return decide.Export(ex.meta, ex.qid, ex.kind, ex.offs, ex.pid, ex.r, A * ex.r + B, ex.grade, ex.set_logit, None)
+
+
+def isotonic_export(ex: decide.Export, iso) -> decide.Export:
+    q = np.clip(iso(ex.r), 1e-6, 1 - 1e-6)
+    return decide.Export(ex.meta, ex.qid, ex.kind, ex.offs, ex.pid, ex.r, np.log(q / (1 - q)), ex.grade, ex.set_logit, None)
+
+
+def truncation_baselines(cal: decide.Export, exports: dict) -> dict:
+    """Ranked list truncation bars: best fixed k on calib ordinary pools (k = 0..CAP), and per-query oracle k."""
+    def f1_at(ex, i, sl, k, thr):
+        order = decide.ranking(ex.r[sl], ex.pid[sl])
+        return set_scores(list(order[:k]), set(np.flatnonzero(ex.grade[sl] >= thr)))["f1"]
+    ks = range(decide.CAP + 1)
+    calib_f1 = {k: float(np.mean([f1_at(cal, i, sl, k, 1) for i, sl in cal.pools("ord")])) for k in ks}
+    best = max(ks, key=lambda k: (calib_f1[k], -k))
+    out = {"fixed_k": best, "calib_f1_by_k": calib_f1, "splits": {}}
+    for s, ex in exports.items():
+        thr = 2 if s in ("dl19", "dl20") else 1
+        row = {}
+        for kind in ("ord", "sub", "zero", "zpos"):
+            pools = list(ex.pools(kind))
+            if not pools:
+                continue
+            fixed = [f1_at(ex, i, sl, best, thr) for i, sl in pools]
+            oracle = [max(f1_at(ex, i, sl, k, thr) for k in ks) for i, sl in pools]
+            row[kind] = {"f1_fixed_k": float(np.mean(fixed)), "f1_oracle_k": float(np.mean(oracle)), "queries": len(pools)}
+        out["splits"][s] = row
+    return out
+
+
+def conformal(cal_pa: list, test_pa: dict, alphas=(0.10, 0.05)) -> dict:
+    """Split conformal return sets: return every passage with p >= lambda. lambda is the finite-sample alpha quantile
+    of max_{relevant} p over calib pools with a relevant passage, so P(set holds a relevant passage) >= 1 - alpha
+    when test pools are exchangeable with calib (MS MARCO dev); TREC DL (grade >= 2) is a shifted test."""
+    s = np.sort([p[y > 0].max() for p, y in cal_pa if (y > 0).any()])
+    out = {}
+    for a in alphas:
+        j = int(np.floor(a * (len(s) + 1))) - 1
+        lam = float(s[j]) if j >= 0 else 0.0
+        row = {"lambda": lam, "calib_pools": len(s)}
+        for split, pa in test_pa.items():
+            pos = [(p, y) for p, y in pa if (y > 0).any()]
+            if pos:
+                row[split] = {"coverage": float(np.mean([(p[y > 0] >= lam).any() for p, y in pos])),
+                              "mean_set_size": float(np.mean([(p >= lam).sum() for p, y in pos])),
+                              "median_set_size": float(np.median([(p >= lam).sum() for p, y in pos])), "pools": len(pos)}
+        out[f"{1 - a:.2f}"] = row
+    return out
 
 
 def ranking_identical(root: Path, split: str) -> bool:
@@ -168,6 +261,7 @@ def build(cfg, tag: str) -> dict:
             probs.append(pr["p"]); rels.append(cal_ex.grade[sl] >= 1)
         t = decide.choose_threshold(probs, rels)
         entry = {"intercepts": icp, "threshold": t, "splits": {}}
+        cal_ev = evaluate(cal_ex, hurdle, icp["delta_b"], icp["delta_a"], None, 1)
         for s in splits:
             ex = load(s)
             if ex is None:
@@ -176,7 +270,16 @@ def build(cfg, tag: str) -> dict:
             for mode, (db, da) in (("raw", (0.0, 0.0)), ("src", (icp["delta_b"], icp["delta_a"]))):
                 ev = evaluate(ex, hurdle, db, da, t if mode == "src" else None, thr)
                 entry["splits"].setdefault(s, {})[mode] = summarize(ev)
+                if "zero" in ev["pools"] and "zpos" in ev["pools"]:   # matched pools: none vs one relevant passage
+                    rs = list(ev["pools"]["zero"].values()) + list(ev["pools"]["zpos"].values())
+                    lab = np.array([0] * len(ev["pools"]["zero"]) + [1] * len(ev["pools"]["zpos"]), float)
+                    entry["splits"][s][mode]["answerable"] = {
+                        sig: auroc(np.array([r[key] for r in rs]), lab) for sig, key in
+                        (("set_prob", "a"), ("utility", "conf"), ("max_p", "max_p"), ("top", "h_top"),
+                         ("margin", "h_margin"), ("spread", "h_spread"))}
                 per_query[(name, s, mode)] = ev
+        entry["conformal"] = conformal(cal_ev["ord_pa"], {s: per_query[(name, s, "src")]["ord_pa"] for s in splits
+                                                           if (name, s, "src") in per_query and s != "seldev"})
         for a, b in (("dl19", "dl20"), ("dl20", "dl19")):    # adaptation diagnostic: fit on one DL year
             fa = load(a)
             if fa is None or load(b) is None:
@@ -202,6 +305,9 @@ def build(cfg, tag: str) -> dict:
     A, B = decide.fit_platt_raw(cal.r[rows], (cal.grade[rows] >= 1).astype(float))
     res["raw_platt"] = {"a": A, "b": B}
     run_model("raw+platt", loader(any_model, lambda ex: platt_export(ex, A, B)), hurdle=False)
+    iso = fit_isotonic(cal.r[rows], (cal.grade[rows] >= 1).astype(float))
+    run_model("raw+isotonic", loader(any_model, lambda ex: isotonic_export(ex, iso)), hurdle=False)
+    res["truncation"] = truncation_baselines(cal, {s: loader(any_model)(s) for s in splits})
     for m, meta in ms.items():
         run_model(m, loader(m), meta["hurdle"])
 
@@ -218,7 +324,8 @@ def build(cfg, tag: str) -> dict:
     tests = {}
     for name, (a, b, kind, key, sign) in {"T1_brier_attn_vs_ffn": ("attn_hurdle", "ffn_hurdle", "ord", "brier_judged", -1),
                                           "T2_f1_hurdle_vs_indep": ("attn_hurdle", "attn_indep", "sub", "f1_ef1", 1),
-                                          "A1_brier_2blocks_vs_1": ("attn_hurdle_b2", "attn_hurdle", "ord", "brier_judged", -1)}.items():
+                                          "A1_brier_2blocks_vs_1": ("attn_hurdle_b2", "attn_hurdle", "ord", "brier_judged", -1),
+                                          "A2_brier_features_vs_scores": ("attn_hurdle", "attn_hurdle_score", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -306,7 +413,36 @@ def tables_md(res: dict, ms: dict) -> str:
         L.append(f"| {m} | {_f(k_(m,'dl19','sub','aurc_utility'),3)} / {_f(k_(m,'dl20','sub','aurc_utility'),3)} | "
                  f"{_f(k_(m,'dl19','sub','aurc_set_prob'),3)} / {_f(k_(m,'dl20','sub','aurc_set_prob'),3)} | "
                  f"{_f(k_(m,'dl19','sub','aurc_max_p'),3)} / {_f(k_(m,'dl20','sub','aurc_max_p'),3)} |")
-    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth ablation secondary (labels-only heads, 3 seeds, seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Brier decomposition (TREC DL judged pairs, source-calibrated; reliability lower = better calibrated, resolution higher = better separation)", "",
+          "| Model | DL19 reliability | DL19 resolution | DL20 reliability | DL20 resolution | uncertainty 19/20 |", "|---|---|---|---|---|---|"]
+    for m in res["models"]:
+        L.append(f"| {m} | {_f(j(m,'dl19','src','reliability'),5)} | {_f(j(m,'dl19','src','resolution'),5)} | "
+                 f"{_f(j(m,'dl20','src','reliability'),5)} | {_f(j(m,'dl20','src','resolution'),5)} | "
+                 f"{_f(j(m,'dl19','src','uncertainty'),4)} / {_f(j(m,'dl20','src','uncertainty'),4)} |")
+    tr = res.get("truncation", {})
+    if tr:
+        L += ["", f"## Ranked list truncation bars (best fixed k on calib = {tr['fixed_k']}; oracle k per query)", "",
+              "| Split | pools | F1 fixed k | F1 oracle k |", "|---|---|---|---|"]
+        for sp, row in tr["splits"].items():
+            for kind, r in row.items():
+                L.append(f"| {sp} {kind} | {r['queries']} | {_f(r['f1_fixed_k'],3)} | {_f(r['f1_oracle_k'],3)} |")
+    L += ["", "## Abstention baselines (raw-score signals; risk from each model's own best non-empty set; DL subpools)", "",
+          "| Model | AURC top score 19/20 | AURC margin 19/20 | AURC spread 19/20 | answerable AUROC 19/20 (zero vs matched positive pools): set prob · utility · max p · top score · margin · spread |",
+          "|---|---|---|---|---|"]
+    for m in res["models"]:
+        L.append(f"| {m} | {_f(k_(m,'dl19','sub','aurc_h_top'),3)} / {_f(k_(m,'dl20','sub','aurc_h_top'),3)} | "
+                 f"{_f(k_(m,'dl19','sub','aurc_h_margin'),3)} / {_f(k_(m,'dl20','sub','aurc_h_margin'),3)} | "
+                 f"{_f(k_(m,'dl19','sub','aurc_h_spread'),3)} / {_f(k_(m,'dl20','sub','aurc_h_spread'),3)} | "
+                 + " / ".join(" · ".join(_f(res["models"][m]["splits"].get(sp, {}).get("src", {}).get("answerable", {}).get(g), 3)
+                                         for g in ("set_prob", "utility", "max_p", "top", "margin", "spread"))
+                              for sp in ("dl19", "dl20")) + " |")
+    L += ["", "## Conformal return sets (fit on calib; coverage = share of answerable pools whose set holds a relevant passage)", "",
+          "| Model | target | dev coverage / mean size | DL19 coverage / mean size | DL20 coverage / mean size |", "|---|---|---|---|---|"]
+    for m, e in res["models"].items():
+        for tgt, row in e.get("conformal", {}).items():
+            c = lambda sp: (f"{_f(row[sp]['coverage'],3)} / {_f(row[sp]['mean_set_size'],1)}" if sp in row else "—")
+            L.append(f"| {m} | {tgt} | {c('dev')} | {c('dl19')} | {c('dl20')} |")
+    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth / A2 feature ablations secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "
