@@ -10,7 +10,9 @@ for repo, rev, pats in [('Qwen/Qwen3-Reranker-0.6B', 'e61197ed45024b0ed8a2d74b80
                         ('Qwen/Qwen3-Reranker-8B', '77d193c791ed757ca307ee72715aa132723da912', ['*.json', '*.safetensors', '*.txt']),
                         ('cross-encoder/ettin-reranker-400m-v1', '5dca36282a5d85f368d2544002513a29159b4c9e', ['*.json', 'model.safetensors', '*/model.safetensors']),
                         ('cross-encoder/ettin-reranker-150m-v1', '025501c4e0f9bbeb4c5b198318e0089ff061cc14', ['*.json', 'model.safetensors', '*/model.safetensors']),
-                        ('cross-encoder/ettin-reranker-1b-v1', '7d20e9baad17016fdf5549c08f69a2d7ca3e60c3', ['*.json', 'model.safetensors', '*/model.safetensors'])]:
+                        ('cross-encoder/ettin-reranker-1b-v1', '7d20e9baad17016fdf5549c08f69a2d7ca3e60c3', ['*.json', 'model.safetensors', '*/model.safetensors']),
+                        ('BAAI/bge-reranker-v2-m3', '953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e', ['*.json', 'model.safetensors', 'sentencepiece.bpe.model']),
+                        ('Alibaba-NLP/gte-reranker-modernbert-base', 'f7481e6055501a30fb19d090657df9ec1f79ab2c', ['*.json', 'model.safetensors'])]:
     path = snapshot_download(repo, revision=rev, allow_patterns=pats)
     refs = pathlib.Path(path).parents[1] / 'refs'; refs.mkdir(exist_ok=True); (refs / 'main').write_text(rev)
     print(repo, 'ready:', path)

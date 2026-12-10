@@ -78,7 +78,7 @@ def save_export(ex: decide.Export, path: Path) -> None:
                 grade=ex.grade, set_logit=ex.set_logit)
     if ex.glog is not None:
         arrs["glog"] = ex.glog
-    np.savez(path, **arrs)
+    np.savez_compressed(path, **arrs)                    # pid strings compress ~10x; loads the same
 
 
 def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cache | None = None) -> tuple[float, float]:

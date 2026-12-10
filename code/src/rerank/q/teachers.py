@@ -123,7 +123,8 @@ def score_split(cfg: Config, teacher: LayaTeacher, split: str, batch_size: int =
         cands = dict(list(cands.items())[:limit])
     flat = [(q, c) for q, cs in cands.items() for c in cs]
     queries = split_spec(cfg, split).queries()
-    passages = io.load_collection(cfg.data.collection, {c.pid for _, c in flat})
+    from rerank.data.extra import collection_path
+    passages = io.load_collection(collection_path(cfg, split), {c.pid for _, c in flat})
     out = cfg.work / "teachers" / teacher.name / f"{split}.npz"
     out.parent.mkdir(parents=True, exist_ok=True)
     if limit is None and out.exists() and out.with_suffix(".json").exists() \

@@ -69,6 +69,13 @@ def split_spec(cfg: Config, name: str) -> SplitSpec:
         return SplitSpec(name, d.queries_trec, d.qrels_dl19, 2)   # TREC DL: grades 2-3 relevant
     if name == "dl20":
         return SplitSpec(name, d.queries_trec, d.qrels_dl20, 2)
+    from rerank.data import extra                               # transfer / candidate-pool variants (eval only)
+    if extra.is_external(name):
+        x = extra.external_dir(cfg, name)
+        return SplitSpec(name, x / "queries.tsv", x / "qrels.tsv", 1)
+    if extra.base_split(name) != name:
+        from dataclasses import replace
+        return replace(split_spec(cfg, extra.base_split(name)), name=name)
     raise ValueError(f"unknown split {name!r}; expected one of {ALL_SPLITS}")
 
 

@@ -41,7 +41,8 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
         candidates = dict(list(candidates.items())[:limit])
     queries = split_spec(cfg, split).queries()
     flat = [(qid, c) for qid, cands in candidates.items() for c in cands]
-    passages = io.load_collection(cfg.data.collection, {c.pid for _, c in flat})
+    from rerank.data.extra import collection_path
+    passages = io.load_collection(collection_path(cfg, split), {c.pid for _, c in flat})
 
     if encoder is None:
         bb = cfg.backbone
@@ -114,7 +115,7 @@ def encode_split(cfg: Config, split: str, encoder=None, limit: int | None = None
 
 
 CKPT_EVERY = 1000                                                    # batches between encode checkpoints
-FROZEN_KINDS = ("qwen-reranker", "st-crossencoder")
+FROZEN_KINDS = ("qwen-reranker", "st-crossencoder", "hf-seqcls")
 
 
 def write_raw_run(cfg: Config, split: str, flat, scores: np.ndarray) -> Path:

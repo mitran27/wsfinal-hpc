@@ -17,11 +17,15 @@ case $QSTAGE in
   teach) set -- $QARG; T=$1; shift
          [[ " $* " == *" qtrain58 "* ]] && { cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: no qtrain58 sample (run qcache.sh <b> qtrain58 first)" | tee -a $LOG; exit 7; }; }
          run qteach $T "$@" --batch-size 128 || RC=1
-         mkdir -p $O/teachers/$T; for s in "$@"; do cp $W/work/teachers/$T/$s.* $O/teachers/$T/ 2>/dev/null; done ;;
+         mkdir -p $O/teachers/$T; for s in "$@"; do cp $W/work/teachers/$T/$s.* $O/teachers/$T/ 2>/dev/null; done
+         [ "$*" = extra ] && cp $W/work/teachers/$T/x-*.* $W/work/teachers/$T/*-dense.* $W/work/teachers/$T/*-hybrid.* $O/teachers/$T/ 2>/dev/null ;;
   ext)   run qscreen || RC=1
          [ $RC = 0 ] && { run qext --backbone $QARG || RC=1; }
          mkdir -p $O/q $O/teachers; cp $W/work/teachers/screen.json $O/teachers/ 2>/dev/null
          cp -r "$W/work/q/$D" $O/q/ ;;
+  apply) run qapply --backbone $QARG || RC=1
+         ( cd $W/work/q && find "$QARG" "$QARG+qtrain58" \( -name 'x-*.npz' -o -name '*-dense.npz' -o -name '*-hybrid.npz' \
+             -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done ) ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
 esac
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)

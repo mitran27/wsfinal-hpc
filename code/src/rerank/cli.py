@@ -36,7 +36,8 @@ def _print(obj) -> None:
 
 
 def _splits(names: list[str]) -> list[str]:
-    return list(ALL_SPLITS) if names == ["all"] else names
+    from rerank.data.extra import expand                          # groups: extra, external, beir, bright, pools, ...
+    return list(ALL_SPLITS) if names == ["all"] else expand(names)
 
 
 def cmd_index(cfg, args):
@@ -246,7 +247,7 @@ def cmd_qteach(cfg, args):
     from rerank.models.backbone import pick_device
     from rerank.q.teachers import LayaTeacher, score_split
     t = LayaTeacher(args.name, pick_device())
-    for s in args.splits:
+    for s in _splits(args.splits):
         print(score_split(cfg, t, s, args.batch_size, args.limit))
 
 
@@ -259,6 +260,17 @@ def cmd_qext(cfg, args):
     from rerank.models.backbone import pick_device
     from rerank.q.train import stage_extensions
     _print(stage_extensions(cfg, _q_backbone(cfg, args.backbone), pick_device()))
+
+
+def cmd_qapply(cfg, args):
+    from rerank.models.backbone import pick_device
+    from rerank.q.apply import stage_apply
+    _print(stage_apply(cfg, _q_backbone(cfg, args.backbone), pick_device()))
+
+
+def cmd_xbundle(cfg, args):
+    from rerank.data.extra import bundle
+    _print(bundle(cfg, args.dest))
 
 
 def cmd_qreport(cfg, args):
@@ -357,6 +369,10 @@ def main(argv=None) -> None:
         fn=cmd_seldev)
     s = sub.add_parser("qpick", help="LayaRanker-Q stage 0: raw seldev MRR@10 of each cached reranker; pick the best")
     s.set_defaults(fn=cmd_qpick)
+    s = sub.add_parser("qapply", help="LayaRanker-Q: run every trained head on the extra splits, depth 20/50, shuffles")
+    s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qapply)
+    s = sub.add_parser("xbundle", help="build the transfer and dense/hybrid pool splits into one folder for upload")
+    s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_xbundle)
     s = sub.add_parser("qheads", help="LayaRanker-Q stage 1: labels-only heads (3 arms x 3 seeds), select, export")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qheads)
     s = sub.add_parser("qteach", help="score a split with a Laya teacher in its native typed-question format")

@@ -7,6 +7,8 @@ LayaRanker-Q keeps the reranker frozen: r_i fixes the ranking, h_i feeds the dec
   at that position. Left padding, so the last position is the same token for every row.
 - STCrossEncoder (`backbone.kind = "st-crossencoder"`, Ettin rerankers): r_i = the published score,
   h_i = the input of its final linear layer.
+- HFSeqCls (`backbone.kind = "hf-seqcls"`, e.g. bge-reranker-v2-m3, gte-reranker-modernbert-base): a transformers
+  sequence-classification reranker with one output logit; r_i = that logit, h_i = the input of its final linear layer.
 
 Both expose `hidden_size` and `score_pairs(queries, passages) -> (h [B, H] float32, r [B] float32)` on CPU.
 """
@@ -113,9 +115,44 @@ class STCrossEncoder:
         return h.float().cpu(), r.float().cpu()
 
 
+class HFSeqCls:
+    """AutoModelForSequenceClassification with num_labels == 1. h_i is captured by a hook on the last Linear layer
+    whose output width is 1 (the classifier's output projection), so r_i = w . h_i + b exactly."""
+
+    def __init__(self, cfg, device: torch.device, dtype: torch.dtype) -> None:
+        from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+
+        config = AutoConfig.from_pretrained(cfg.fallback, revision=cfg.fallback_revision)
+        if hasattr(config, "reference_compile"):
+            config.reference_compile = False
+        if getattr(config, "num_labels", 1) != 1:
+            raise ValueError(f"{cfg.fallback}: expected one output logit, got {config.num_labels}")
+        self.tok = AutoTokenizer.from_pretrained(cfg.fallback, revision=cfg.fallback_revision)
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            cfg.fallback, revision=cfg.fallback_revision, config=config, torch_dtype=dtype).to(device).eval()
+        last = [m for m in self.model.modules() if isinstance(m, torch.nn.Linear) and m.out_features == 1]
+        if not last:
+            raise ValueError(f"{cfg.fallback}: no 1-output linear layer to read h_i from")
+        self.out = last[-1]
+        self._h = None
+        self.out.register_forward_pre_hook(lambda mod, inp: setattr(self, "_h", inp[0]))
+        self.device = device
+        self.max_length = cfg.max_length
+        self.hidden_size = self.out.in_features
+
+    @torch.inference_mode()
+    def score_pairs(self, queries: list[str], passages: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        enc = self.tok(queries, passages, padding=True, truncation=True,
+                       max_length=self.max_length, return_tensors="pt").to(self.device)
+        r = self.model(**enc).logits[:, 0]
+        return self._h.float().cpu(), r.float().cpu()
+
+
 def load_frozen(cfg, device: torch.device, dtype: torch.dtype):
     if cfg.kind == "qwen-reranker":
         return QwenReranker(cfg, device, dtype)
     if cfg.kind == "st-crossencoder":
         return STCrossEncoder(cfg, device, dtype)
+    if cfg.kind == "hf-seqcls":
+        return HFSeqCls(cfg, device, dtype)
     raise ValueError(f"backbone kind {cfg.kind!r} is not a frozen reranker")

@@ -16,13 +16,15 @@ if [[ " $QSPLITS " == *" qtrain58 "* ]]; then    # the 58k sample (every train58
   ( flock 9; [ -s $W/work/candidates/qtrain58.tsv ] || rerank qtrain --name qtrain58 2>&1 | tee -a $LOG ) 9>$W/work/candidates/.qtrain58.lock
   cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: qtrain58 sample differs from ids/qtrain58.qids" | tee -a $LOG; exit 7; }
 fi
+if [[ " $QSPLITS " == *" extra "* ]] && [ ! -s $W/work/external/scifact/passages.tsv ]; then
+  echo "STOPPED: transfer splits missing; upload xbundle.zip and unzip it into $W/work (see README)" | tee -a $LOG; exit 7; fi
 RC=0
 for s in $QSPLITS; do
   rerank $ARGS encode $s 2>&1 | grep -v -i warn | tee -a $LOG
   [ ${PIPESTATUS[0]} = 0 ] || { RC=1; break; }
 done
 cp $W/work/runs/raw-*.run $O/runs/ 2>/dev/null
-for d in $W/work/features/*/; do for s in $QSPLITS; do [ -f $d$s/meta.json ] && cp $d$s/meta.json $O/meta/$(basename $d).$s.json; done; done
+for d in $W/work/features/*/; do for m in $d*/meta.json; do [ -f $m ] && cp $m $O/meta/$(basename $d).$(basename $(dirname $m)).json; done; done
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
 printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d}\n' $TAG $hours "$SLURM_JOB_ID" $RC > $O/job.json
 echo "end $(date) rc=$RC a100_hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
