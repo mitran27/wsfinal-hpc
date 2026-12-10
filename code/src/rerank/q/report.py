@@ -24,6 +24,9 @@ passages MS MARCO leaves unlabelled, RocketQA-style); A11 the Laya teacher vs th
 distill_rr). A12 / A13 two-parameter recalibration of attn_indep_dec (shift + temperature fitted on calib,
 rows "<model>+scale") vs shift only, on the T1 / T2 metrics. Stacked backbones (rerank.q.stack: [h_A ; h_B ; z_B], ranking A's): S1 / S2 the stacked decision head vs
 reranker A's own (same ranking, same pools; rows "<A>/labels-attn_indep_dec-s*") on the T1 / T2 metrics.
+The final architecture (stacked backbone, attn_indep_dec_xl head, Laya teacher, seed ensemble; row "ens<n>-final"):
+A14 its Laya teacher vs its continuation; F1 / F2 the deployed ensemble vs the raw reranker + Platt (expected-F1 on
+Platt probabilities, the bottom line); F3 / F4 vs reranker A's simplest decision head (labels-only attn_indep_dec).
 Heads read each pool's top-32 rows by raw score (train.WINDOW, the largest training pool); see train.head_outputs.
 Baselines from the literature (computed here, CPU): raw + Platt and raw + isotonic probabilities; best fixed k
 (chosen on calib) and oracle k for ranked list truncation (Meng et al., SIGIR 2024); reference-free abstention
@@ -46,6 +49,7 @@ B_BOOT, B_PERM = 10000, 10000
 ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_hurdle_b2", "attn_hurdle_score",
         "attn_rank", "attn_rank_rcr")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
+FINAL = "attn_indep_dec_xl"        # the final architecture's head (stacked backbone, Laya-taught, seed ensemble)
 SCALED = ("attn_indep_dec",)       # arms also evaluated with a fitted temperature (tests A12, A13)
 ENSEMBLE = ("attn_hurdle", "attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr")   # rows "ens<n>-<arm>"
 
@@ -422,13 +426,21 @@ def build(cfg, tag: str) -> dict:
                 return None if any(e is None for e in exs) else decide.average_exports(exs)
             ens[v] = f"ens{len(mm)}-{v}"
             run_model(ens[v], ens_load, ms[mm[0]]["hurdle"])
+    fm = sorted(m for m, meta in ms.items() if meta.get("stage") == "distill_dec" and meta["variant"] == FINAL)
+    if len(fm) > 1:                                           # the final architecture, deployed as a seed ensemble
+        def fin_load(s, fm=fm):
+            exs = [loader(m)(s) for m in fm]
+            return None if any(e is None for e in exs) else decide.average_exports(exs)
+        ens["final"] = f"ens{len(fm)}-final"
+        run_model(ens["final"], fin_load, False)
+    groups["base:raw+platt"] = ["raw+platt"]
 
     # ---- primary tests (seed-averaged per query)
     def seed_avg(arm: str, split: str, kind: str, key: str, mode="src") -> dict:
         if arm.startswith("ens:"):                            # the ensemble's own per-query values
             pq = per_query.get((ens.get(arm[4:]), split, mode), {"pools": {}})
             return {q: float(r[key]) for q, r in pq["pools"].get(kind, {}).items() if key in r}
-        if arm.split(":")[0] in ("primary", "scale"):         # rows of an extra group, seed-averaged
+        if arm.split(":")[0] in ("primary", "scale", "base"):  # rows of an extra group, seed-averaged
             vals = defaultdict(list)
             for m in groups.get(arm, []):
                 for q, r in per_query.get((m, split, mode), {"pools": {}})["pools"].get(kind, {}).items():
@@ -459,6 +471,11 @@ def build(cfg, tag: str) -> dict:
                                           "A11_f1_laya_vs_reranker_teacher": ("distill_dec/attn_indep_dec", "distill_rr/attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A12_brier_temperature_dec": ("scale:attn_indep_dec", "attn_indep_dec", "ord", "brier_judged", -1),
                                           "A13_f1_temperature_dec": ("scale:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
+                                          "A14_f1_laya_teacher_final_head": ("distill_dec/attn_indep_dec_xl", "cont_dec/attn_indep_dec_xl", "sub", "f1_ef1", 1),
+                                          "F1_brier_final_vs_raw_platt": ("ens:final", "base:raw+platt", "ord", "brier_judged", -1),
+                                          "F2_f1_final_vs_raw_platt": ("ens:final", "base:raw+platt", "sub", "f1_ef1", 1),
+                                          "F3_brier_final_vs_simplest_head": ("ens:final", "primary:attn_indep_dec", "ord", "brier_judged", -1),
+                                          "F4_f1_final_vs_simplest_head": ("ens:final", "primary:attn_indep_dec", "sub", "f1_ef1", 1),
                                           "S1_brier_stacked_vs_own": ("labels/attn_indep_dec", "primary:attn_indep_dec", "ord", "brier_judged", -1),
                                           "S2_f1_stacked_vs_own": ("labels/attn_indep_dec", "primary:attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A9_f1_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1)}.items():
@@ -511,7 +528,8 @@ def _judged_only(ex: decide.Export, thr: int) -> decide.Export:
 def _extensions(res: dict, ms: dict) -> dict:
     rows = {}
     for fam, stage in [("attn_hurdle", st) for st in ("labels", "cont", "distill", "rcont", "rlcd")] + \
-                      [("attn_indep_dec", st) for st in ("labels", "cont_dec", "distill_dec", "distill_rr")]:
+                      [("attn_indep_dec", st) for st in ("labels", "cont_dec", "distill_dec", "distill_rr")] + \
+                      [(FINAL, st) for st in ("labels", "cont_dec", "distill_dec")]:
         mm = [m for m, meta in ms.items() if meta.get("stage") == stage and meta["variant"] == fam]
         if not mm:
             continue
@@ -592,7 +610,7 @@ def tables_md(res: dict, ms: dict) -> str:
         for tgt, row in e.get("conformal", {}).items():
             c = lambda sp: (f"{_f(row[sp]['coverage'],3)} / {_f(row[sp]['mean_set_size'],1)}" if sp in row else "—")
             L.append(f"| {m} | {tgt} | {c('dev')} | {c('dl19')} | {c('dl20')} |")
-    L += ["", "## Tests: T1, T2 primary (Holm); A1–A13 and S1–S2 secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Tests: T1, T2 primary (Holm); A1–A14, S1–S2 and F1–F4 secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "

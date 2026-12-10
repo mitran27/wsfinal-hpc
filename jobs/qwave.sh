@@ -10,10 +10,14 @@
 #                         qcache <b> extra  ->  apply <b> (after ext)
 #   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (10 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   stacked backbone (ettin400 + qwen4b features, ettin400's ranking):  heads stack  ->  ext stack;
-#                         apply stack after both rerankers' transfer caches
+#                         apply stack after both rerankers' transfer caches. It carries the FINAL ARCHITECTURE:
+#                         stacked features -> candidate-aware set head (width 512, 2 blocks, [SET] token, no positions)
+#                         trained on labels + expected-F1 cut loss -> Laya calibration teacher -> 5-seed deep ensemble
+#                         -> shift (+ temperature if it wins on seldev) -> decision layer; model folder
+#                         out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens; report tests F1-F4, A14
 #   every report job also writes usable model folders (out/<job>/bundles; download: bash jobs/pack.sh bundles)
 #   budget: ~70 A100 h in all (retrain ~3 h and ext ~2.5 h per backbone sample; caching bgem3/gtemb ~3 h; teach ~5 h;
-#           stack ~7 h)
+#           stack ~8 h)
 #   Laya teacher scores on qtrain/calib/seldev (and qtrain58) already exist from the qt-laya* jobs
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
 source "$(dirname "$0")/env.sh"
