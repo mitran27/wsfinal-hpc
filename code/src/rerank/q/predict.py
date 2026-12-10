@@ -5,7 +5,8 @@ A model folder ("bundle", written by `rerank qbundle`) holds everything inferenc
     model.json         the frozen reranker's config (kind, checkpoint, revision, max length), the head's meta and
                        training stats, and the decision window
     calibration.json   fitted on the head's calib export (MS MARCO dev queries no model trained on): the two intercepts
-                       (delta_b on every passage logit, delta_a on the set logit), the probability threshold with the best
+                       (delta_b on every passage logit, delta_a on the set logit), a temperature on each logit when it
+                       lowers the seldev Brier (two-parameter recalibration), the probability threshold with the best
                        mean F1, and split-conformal cut-offs for 90% / 95% coverage
 
 `LayaRankerQ.load(folder).predict(query, passages)` returns one report per query. Every quantity comes from the same
@@ -15,9 +16,12 @@ recall budgets, guaranteed-coverage sets), whether or not the head beats a globa
   per passage  rank (frozen and, for ranker heads, the head's), raw and adjusted score, P(relevant), the independent
                P(relevant) b_i before the set factor, a Venn-Abers interval [p0, p1] and its point estimate (Vovk & Petej
                2014), uncertainty (entropy, bits), returned / in-threshold / in-conformal / in-recall-controlled flags,
-               grade distribution (heads distilled from graded teachers only)
+               grade distribution (heads distilled from graded teachers only), P(first relevant passage is this one),
+               spread of P(relevant) across the ensemble's heads (model uncertainty)
   per query    P(any relevant passage), expected number of relevant passages and its distribution, expected
-               precision / recall at 1, 3, 5, 10, expected reciprocal rank, the expected-F1 curve U(k)
+               precision / recall at 1, 3, 5, 10, P(a relevant passage in the top k) and the smallest k reaching 90% /
+               95% of it (context size for RAG), expected reciprocal rank, the expected-F1 curve U(k), ensemble
+               disagreement (mutual information, bits: high = the heads disagree, e.g. out of domain)
   decisions    expected-F1 return set or abstention (with confidence = best U(k>0) - U(0)); threshold set; conformal
                sets with a coverage guarantee; smallest k reaching 90% expected recall; largest k keeping 80% expected
                precision; fixed top 10; conformal recall control: sets whose expected share of missed relevant
@@ -25,7 +29,8 @@ recall budgets, guaranteed-coverage sets), whether or not the head beats a globa
                selective answering with the top passage at a guaranteed precision (80% / 90%, Learn-then-Test);
                cost_sensitive(report, cost_fp, cost_fn, cost_per_item) for any application's own costs
 A bundle may hold several heads (`--model <variant>:ens`, every seed): their logits are averaged, the deep-ensemble recipe
-that stays best calibrated under dataset shift (Ovadia et al. 2019).
+that stays best calibrated under dataset shift (Ovadia et al. 2019). A head trained on a stack of two rerankers
+(rerank.q.stack) gets a folder whose model.json names both; live scoring then runs both rerankers.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ CONFORMAL = (0.90, 0.95)
 RECALL = (0.90, 0.80)                       # conformal risk control targets: expected recall of the returned set
 AT = (1, 3, 5, 10)
 VA_BINS, VA_GRID = 1000, 200                # Venn-Abers: calib scores in quantile bins; lookup grid of test scores
+HIT = (0.90, 0.95)                          # smallest k holding this share of P(any relevant passage)
 SELECTIVE = (0.80, 0.90)                    # answer-with-the-top-passage: guaranteed precision targets
 DELTA = 0.05                                # risk level of the selective-answer bound
 TAU_GRID = tuple(round(0.05 * i, 2) for i in range(4, 20))   # 0.20 .. 0.95, fixed before seeing data
@@ -63,12 +69,16 @@ KNOWN = {
 
 
 def _backbone(cfg, tag: str):
+    from dataclasses import replace
     from rerank.config import BackboneConfig
     if cfg.backbone.tag == tag:
         return cfg.backbone
     if tag in KNOWN:
         kind, ck, rev, bs = KNOWN[tag]
         return BackboneConfig(kind=kind, fallback=ck, fallback_revision=rev, max_length=512, batch_size=bs)
+    L = tag.rpartition("-L")[2]
+    if L.isdigit() and replace(cfg.backbone, max_length=int(L)).tag == tag:   # the configured reranker at another length
+        return replace(cfg.backbone, max_length=int(L))
     raise ValueError(f"backbone config is {cfg.backbone.tag}, the head was trained on {tag}: pass the matching --set flags")
 
 
@@ -211,10 +221,17 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
                  calib_queries: int | None = None) -> dict:
     """Write a model folder for one trained head. cfg.backbone must be the reranker the head was trained on.
     calib_split / calib_queries refit the calibration on (the first n labelled queries of) another exported split."""
+    from rerank.q import stack
     from rerank.q.train import WINDOW, save_export
     names = _pick(qdir, model)
     tag = qdir.name.split("+")[0]
-    bb = _backbone(cfg, tag)
+    pa = stack.parts(cfg, tag)
+    if pa:                                                       # stacked backbone: both rerankers run live
+        st = json.loads((cfg.work / "features" / tag / "stack.json").read_text())
+        bb = {"stack": tag, "part_tags": list(pa), "parts": [asdict(_backbone(cfg, t)) for t in pa],
+              "z_mean": st["z_mean"], "z_std": st["z_std"]}
+    else:
+        bb = asdict(_backbone(cfg, tag))
     meta = json.loads((qdir / names[0] / "meta.json").read_text())
     hurdle = bool(meta["hurdle"])
     cal = decide.average_exports([decide.Export.load(qdir / m / f"{calib_split}.npz") for m in names])
@@ -223,6 +240,21 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
     thr = 2 if calib_split.split("@")[0].split("-")[0] in ("dl19", "dl20") else 1
     fit, held = _halves(cal)
     icp = decide.fit_intercepts(fit, hurdle, threshold=thr)
+    sc = decide.fit_intercepts(fit, hurdle, threshold=thr, scale=True)     # shift + temperature, used if it wins on seldev
+    temp = {"scale_b": sc["scale_b"], "scale_a": sc["scale_a"], "used": False}
+    sel_files = [qdir / m / "seldev.npz" for m in names]
+    if all(f.exists() for f in sel_files):
+        sel = decide.average_exports([decide.Export.load(f) for f in sel_files])
+
+        def sel_brier(ex, db, da):                               # the heads' selection metric: query-macro Brier
+            return float(np.mean([np.mean((decide.pool_probs(ex.z[sl], float(ex.set_logit[i]), hurdle, db, da)["p"]
+                                           - (ex.grade[sl] >= 1)) ** 2) for i, sl in ex.pools("ord")]))
+        b0 = sel_brier(sel, icp["delta_b"], icp["delta_a"])
+        b1 = sel_brier(decide.scale_export(sel, sc["scale_b"], sc["scale_a"]), sc["delta_b"], sc["delta_a"])
+        temp.update(seldev_brier_shift_only=b0, seldev_brier_with_temperature=b1, used=bool(b1 < b0))
+    if temp["used"]:
+        fit, held = (decide.scale_export(e, sc["scale_b"], sc["scale_a"]) for e in (fit, held))
+        icp = {"delta_b": sc["delta_b"], "delta_a": sc["delta_a"]}
 
     def probs(ex):
         P, Y = [], []
@@ -238,7 +270,9 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
         j = int(np.floor((1 - c) * (len(s) + 1))) - 1
         conf[f"{c:.2f}"] = float(s[j]) if j >= 0 else 0.0
     top = [decide.ranking(held.r[sl], held.pid[sl])[0] for _, sl in held.pools("ord")]
-    calib = {"delta_b": icp["delta_b"], "delta_a": icp["delta_a"], "threshold": t, "conformal_lambda": conf,
+    calib = {"delta_b": icp["delta_b"], "delta_a": icp["delta_a"],
+             "scale_b": temp["scale_b"] if temp["used"] else 1.0, "scale_a": temp["scale_a"] if temp["used"] else 1.0,
+             "temperature": temp, "threshold": t, "conformal_lambda": conf,
              "recall_control_lambda": recall_control(list(zip(ph, yh))),
              "selective_answer_tau": selective_answer(np.array([p[i] for p, i in zip(ph, top)]),
                                                       np.array([y[i] for y, i in zip(yh, top)])),
@@ -257,7 +291,7 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
     save_export(cal, dest / "calib_export.npz")                  # lets anyone refit or audit the calibration offline
     init = json.loads((qdir / "init.json").read_text()) if (qdir / "init.json").exists() else {}
     head = dict(meta, ensemble=names) if len(names) > 1 else meta
-    (dest / "model.json").write_text(json.dumps({"backbone": asdict(bb), "backbone_tag": tag, "head": head, "heads": names,
+    (dest / "model.json").write_text(json.dumps({"backbone": bb, "backbone_tag": tag, "head": head, "heads": names,
                                                  "source": f"{qdir.name}/{model if len(names) > 1 else names[0]}",
                                                  "window": WINDOW, "init": init}, indent=2))
     (dest / "calibration.json").write_text(json.dumps(calib, indent=1))
@@ -286,7 +320,11 @@ class LayaRankerQ:
         self.ranker = self.head.rank_out is not None
         h = self.info["head"]
         self.graded = h.get("stage") in ("distill", "distill_dec") or str(h.get("start", "")).startswith("distill")
-        self.bb = BackboneConfig(**self.info["backbone"])
+        b = self.info["backbone"]
+        self.stack = b if "stack" in b else None
+        self.bbs = [BackboneConfig(**x) for x in b["parts"]] if self.stack else [BackboneConfig(**b)]
+        self.bb = self.bbs[0]
+        self.batch_size = min(x.batch_size for x in self.bbs)
         self._encoder = encoder
 
     @classmethod
@@ -298,12 +336,17 @@ class LayaRankerQ:
         if self._encoder is None:
             from rerank.models.backbone import pick_dtype
             from rerank.models.frozen import load_frozen
-            self._encoder = load_frozen(self.bb, self.device, pick_dtype(self.bb.dtype, self.device))
+            encs = [load_frozen(bb, self.device, pick_dtype(bb.dtype, self.device)) for bb in self.bbs]
+            if self.stack:
+                from rerank.q.stack import StackedFrozen
+                self._encoder = StackedFrozen(*encs, self.stack["z_mean"], self.stack["z_std"])
+            else:
+                self._encoder = encs[0]
         return self._encoder
 
     def score(self, query: str, passages: list[str], batch_size: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-        """Frozen reranker: h_i (float16-rounded, as cached for training) and raw scores r_i."""
-        bs = batch_size or self.bb.batch_size
+        """Frozen reranker(s): h_i (float16-rounded, as cached for training) and raw scores r_i."""
+        bs = batch_size or self.batch_size
         order = sorted(range(len(passages)), key=lambda i: len(passages[i]))   # length order, as the cache was built
         H = np.zeros((len(passages), self.encoder.hidden_size), np.float16)
         R = np.zeros(len(passages), np.float32)
@@ -330,12 +373,15 @@ class LayaRankerQ:
         c.dim = c.vec.shape[1]
         pool = [Pool("q", "ord", np.arange(len(ids)))]
         outs = [T.head_outputs(h, c, pool, self.device) for h in self.heads]       # several heads: deep ensemble
-        z = np.mean([o["z"][0] for o in outs], 0)
-        sl = float(np.mean([o["set_logit"][0] for o in outs]))
+        sb, sa = self.calib.get("scale_b", 1.0), self.calib.get("scale_a", 1.0)    # fitted temperature (1.0: none)
+        z = np.mean([o["z"][0] for o in outs], 0) * sb
+        sl = float(np.mean([o["set_logit"][0] for o in outs])) * sa
+        members = [decide.pool_probs(np.asarray(o["z"][0]) * sb, float(o["set_logit"][0]) * sa, self.hurdle,
+                                     self.calib["delta_b"], self.calib["delta_a"])["p"] for o in outs] if len(outs) > 1 else None
         r_eff = np.mean([o["r_eff"][0] for o in outs], 0) if outs[0].get("r_eff") else c.r
         glog = np.mean([o["glog"][0] for o in outs], 0) if all(o.get("glog") for o in outs) else None
         return report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
-                      model=self.info["source"], query=query)
+                      model=self.info["source"], query=query, members=members)
 
 
 # ---------------------------------------------------------------- the decision report
@@ -344,7 +390,8 @@ def _entropy_bits(p):
     return -(p * np.log2(p) + (1 - p) * np.log2(1 - p))
 
 
-def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None) -> dict:
+def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None,
+           members=None) -> dict:
     pr = decide.pool_probs(z, set_logit, hurdle, calib["delta_b"], calib["delta_a"])
     p, b, a, u = pr["p"], pr["b"], pr["a"], pr["u"]
     frozen = decide.ranking(r, ids)
@@ -363,6 +410,14 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     surv = np.concatenate([[1.0], np.cumprod(1 - b[order])[:-1]])
     first = (a / max(u, 1e-300)) * b[order] * surv
     err = float(np.sum(first / np.arange(1, n + 1)))
+    hit = np.cumsum(first)                                         # P(a relevant passage in the top k); hit[n-1] = a
+    hit_at = {kk: float(hit[kk - 1]) for kk in AT if kk <= n}
+    k_hit = {f"{c:.2f}": (int(np.searchsorted(hit, c * a - 1e-12) + 1) if a > 0 else 0) for c in HIT}
+    first_of = {int(i): float(f) for i, f in zip(order, first)}
+    if members is not None:                                        # deep-ensemble spread (model uncertainty)
+        M = np.clip(np.asarray(members, dtype=np.float64), 1e-12, 1 - 1e-12)
+        sd = M.std(0)
+        mi = _entropy_bits(M.mean(0)) - np.mean([_entropy_bits(m) for m in M], 0)   # mutual information (BALD), bits
     prec = {kk: float(ps[:kk].sum() / kk) for kk in AT if kk <= n}
     rec = {kk: float(ps[:kk].sum() / ec) if ec > 0 else 0.0 for kk in AT if kk <= n}
     cum = np.cumsum(ps)
@@ -388,9 +443,12 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     for i in order:
         row = {"id": str(ids[i]), "rank": rank_of[int(i)], "rank_frozen": frank_of[int(i)], "score_raw": float(r[i]),
                "p_relevant": float(p[i]), "p_relevant_independent": float(b[i]), "uncertainty_bits": float(ent[i]),
+               "p_first_relevant": first_of[int(i)],
                "returned": int(i) in ret, "in_threshold_set": float(p[i]) >= t,
                **{f"in_conformal_{c}": float(p[i]) >= lam for c, lam in calib["conformal_lambda"].items()},
                **{f"in_recall_controlled_{c}": float(p[i]) >= lam for c, lam in rc.items()}}
+        if members is not None:
+            row["p_relevant_ensemble_std"] = float(sd[i])
         if va:
             row["p_interval_venn_abers"] = [float(p0[i]), float(p1[i])]
             row["p_venn_abers"] = float(pva[i])
@@ -409,8 +467,14 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
             "expected_relevant_count": ec,
             "relevant_count_distribution": {**{str(c): count[c] for c in range(cmax + 1)}, f">{cmax}": count[-1]},
             "expected_precision_at": prec, "expected_recall_at": rec, "expected_reciprocal_rank": err,
+            "p_hit_at": hit_at,
+            "k_for_hit_share": {c: {"k": kk, "p_hit": float(hit[kk - 1]) if kk else 0.0,          # smallest k with
+                                    "p_hit_given_any": float(hit[kk - 1] / a) if kk else 0.0}       # P(hit@k | any) >= c
+                                for c, kk in k_hit.items()},
             "expected_f1_curve": [float(x) for x in U],
             "mean_uncertainty_bits_top10": float(ent[order[:10]].mean()),
+            **({"ensemble_heads": len(members), "ensemble_disagreement_bits_top10": float(mi[order[:10]].mean())}
+               if members is not None else {}),
         },
         "decision": {"policy": "maximise expected F1 (at most 10 results)", "k": k, "abstain": k == 0,
                      "returned": [ids[i] for i in order[:k]], "expected_f1": float(U[k]),

@@ -400,28 +400,39 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
 
 
 def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict, extra: dict | None) -> None:
-    """Calibration teaching for the decision head: continue each labels-attn_indep_dec seed with the eligible Laya
-    teachers' calibrated P(relevant) and grade distribution (System One decision models asked in their native typed
-    format; the same targets as the attn_hurdle distillation) vs the same steps without a teacher (cont_dec, the
-    matched control). The rerankers stay the backbones; Laya only teaches calibration."""
-    if extra is None:
-        report["dec_distill_gate"] = {"pass": False, "reason": "no eligible teacher"}
-        return
+    """Calibration teaching for the decision head: continue each labels-attn_indep_dec seed with a teacher, against the
+    same steps without one (cont_dec, the matched control):
+      distill_dec  the eligible Laya teachers' calibrated P(relevant) and grade distribution (the attn_hurdle targets)
+      distill_rr   the other cached rerankers' calibrated P(relevant), averaged (dense soft labels, RocketQA-style)
+    The rerankers stay the backbones; a student never learns from its own reranker(s)."""
+    from rerank.q import stack
+    from rerank.q import teachers as T
     tr = caches["qtrain"]
-    metas = {"distill_dec": [], "cont_dec": []}
-    for seed in SEEDS:
+    own = stack.parts(cfg, tag) or (tag.split("+")[0],)
+    rr = T.targets(cfg, TRAIN, family="rr", exclude=tuple(f"{T.RR}{t}" for t in own))
+    if rr is not None and list(rr["pid"]) != list(tr.pids):        # a data condition, reported rather than failing
+        print("reranker-teacher rows do not line up with the qtrain cache: distill_rr skipped", flush=True)
+        rr = None
+    report["rr_teachers"] = rr["teachers"] if rr else []
+    teach = {}
+    if extra is not None:
+        teach["distill_dec"] = (extra, report["teachers"])
+    if rr is not None:
+        teach["distill_rr"] = ({"t_rel": rr["t_rel"], "t_grade": rr["t_grade"]}, rr["teachers"])
+    metas = {m: [] for m in list(teach) + ["cont_dec"]}
+    for seed in SEEDS if teach else ():
         mt0 = f"labels-attn_indep_dec-s{seed}"
         if not (qdir(cfg, tag) / mt0 / "head.pt").exists():
             continue
-        for mode in ("distill_dec", "cont_dec"):
-            want = report["teachers"] if mode == "distill_dec" else []
+        for mode in list(teach) + ["cont_dec"]:
+            ex, want = teach.get(mode, (None, []))
             done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
             if done is not None and done.get("teachers", []) == want:
                 metas[mode].append(done)
                 continue
             head, m0 = _load_head(cfg, tag, mt0, tr, device)
-            res = run(head, tr, caches["seldev"], device, "distill" if mode == "distill_dec" else "labels", m0["lr"], seed,
-                      STEPS["distill"], extra if mode == "distill_dec" else None, calib=caches["calib"],
+            res = run(head, tr, caches["seldev"], device, "distill" if ex is not None else "labels", m0["lr"], seed,
+                      STEPS["distill"], ex, calib=caches["calib"],
                       log=lambda s, mode=mode, seed=seed: print(f"[{tag} {mode}-s{seed}] {s}", flush=True))
             mt = f"{mode}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": "attn_indep_dec", "hurdle": False, "seed": seed,
@@ -429,8 +440,9 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
                     **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
-    report["dec_distill_gate"] = (_gate(metas["distill_dec"], metas["cont_dec"]) if metas["distill_dec"]
-                                  else {"pass": False, "reason": "no labels-attn_indep_dec heads"})
+    for mode, key in (("distill_dec", "dec_distill_gate"), ("distill_rr", "rr_distill_gate")):
+        report[key] = (_gate(metas[mode], metas["cont_dec"]) if metas.get(mode) else
+                       {"pass": False, "reason": "no eligible teacher" if mode not in teach else "no labels-attn_indep_dec heads"})
 
 
 def pick_backbone(cfg: Config) -> dict:

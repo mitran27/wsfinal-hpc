@@ -3,7 +3,9 @@
 An export (`*.npz`, written by rerank.q.train.export) holds, per pool, the pre-calibration auxiliary logits
 z_i = alpha r_i + beta and the set logit. Calibration adds two intercepts (delta_b to every z_i, delta_a to the set
 logit), fitted jointly on `calib` (ordinary + p0/p1 pools) by the passage and pool losses, so p_i = a b_i / u keeps
-its identities. Every policy uses at most CAP results.
+its identities. Every policy uses at most CAP results. fit_intercepts(scale=True) also fits a scale on each logit
+(two-parameter recalibration: shift and temperature, which removes most decision-model miscalibration in Beyond
+Ranking, arXiv 2611.11480); scale_export applies it, and the intercepts are then refit on the scaled logits.
 
 Policies
 - ef1        hurdle expected utility: U(0) = 1 - a; U(k) = (a / u) * E_ind[F1(k)] with inputs b_i (prefix of r order)
@@ -63,6 +65,11 @@ def average_exports(exs: list) -> "Export":
                   np.mean([e.z for e in exs], 0), e0.grade, np.mean([e.set_logit for e in exs], 0), glog)
 
 
+def scale_export(ex: "Export", sb: float, sa: float = 1.0) -> "Export":
+    """Passage logits times sb and set logits times sa (a fitted temperature)."""
+    return Export(ex.meta, ex.qid, ex.kind, ex.offs, ex.pid, ex.r, ex.z * sb, ex.grade, ex.set_logit * sa, ex.glog)
+
+
 def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
@@ -104,8 +111,10 @@ def decide_pool(ex: Export, i: int, sl: slice, hurdle: bool, db: float, da: floa
 
 
 # ---------------------------------------------------------------- post-hoc fitting on calib
-def fit_intercepts(ex: Export, hurdle: bool, threshold: int = 1, weak: float = 0.2, mask_top: int = 3) -> dict:
-    """delta_b (and delta_a for hurdle arms) minimising passage BCE + pool BCE on calib exports."""
+def fit_intercepts(ex: Export, hurdle: bool, threshold: int = 1, weak: float = 0.2, mask_top: int = 3,
+                   scale: bool = False) -> dict:
+    """delta_b (and delta_a for hurdle arms) minimising passage BCE + pool BCE on calib exports; scale=True also fits
+    scale_b (and scale_a) multiplying the logits first (1.0 otherwise, the same computation exactly)."""
     import torch
     from torch.nn import functional as F
 
@@ -129,17 +138,22 @@ def fit_intercepts(ex: Export, hurdle: bool, threshold: int = 1, weak: float = 0
     P = len(set_l)
     db = torch.zeros((), dtype=torch.float64, requires_grad=True)
     da = torch.zeros((), dtype=torch.float64, requires_grad=True)
+    lb = torch.zeros((), dtype=torch.float64, requires_grad=True)          # log scales
+    la = torch.zeros((), dtype=torch.float64, requires_grad=True)
     params = [db, da] if hurdle else [db]
+    if scale:
+        params += [lb, la] if hurdle else [lb]
     opt = torch.optim.LBFGS(params, max_iter=100, line_search_fn="strong_wolfe")
 
     def closure():
         opt.zero_grad()
-        zz = z + db
+        zz = z * torch.exp(lb) + db
         log1mb = -F.softplus(zz)
         log_empty = torch.zeros(P, dtype=torch.float64).index_add(0, po, log1mb)
         log_u = torch.log(-torch.expm1(log_empty.clamp(max=-1e-12)))
         if hurdle:
-            log_a, log_1ma = F.logsigmoid(sl_ + da), F.logsigmoid(-(sl_ + da))
+            sa_ = sl_ * torch.exp(la) + da
+            log_a, log_1ma = F.logsigmoid(sa_), F.logsigmoid(-sa_)
         else:
             log_a, log_1ma = log_u, log_empty
         log_p = (log_a - log_u)[po] + F.logsigmoid(zz)
@@ -155,7 +169,10 @@ def fit_intercepts(ex: Export, hurdle: bool, threshold: int = 1, weak: float = 0
         return loss
 
     opt.step(closure)
-    return {"delta_b": float(db.detach()), "delta_a": float(da.detach()) if hurdle else 0.0}
+    out = {"delta_b": float(db.detach()), "delta_a": float(da.detach()) if hurdle else 0.0}
+    if scale:
+        out.update(scale_b=float(torch.exp(lb).detach()), scale_a=float(torch.exp(la).detach()) if hurdle else 1.0)
+    return out
 
 
 def fit_platt_raw(r: np.ndarray, y: np.ndarray) -> tuple[float, float]:

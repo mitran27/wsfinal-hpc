@@ -3,7 +3,8 @@
 #   bash jobs/qstage.sh heads <backbone|all> [qtrain58]   labels-only heads: 5 arms (attn_hurdle, attn_indep,
 #            ffn_hurdle, attn_hurdle_b2, attn_hurdle_score) x 5 seeds x 2 lrs, selected on seldev -> out/q1-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh teach [splits]             Laya + Laya Typed teachers (default: qtrain calib seldev) -> out/qt-<teacher>
-#   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations -> out/q2-<backbone>[-qtrain58]
+#   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations; the decision head
+#            taught by Laya and, separately, by the other rerankers, each vs a matched continuation -> out/q2-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh apply <backbone>           every trained head on transfer / dense / hybrid pools, depth 20/50,
 #            shuffles, head cost -> out/q3-<backbone>   (needs qcache.sh <backbone> extra)
 #   bash jobs/qstage.sh retrain <backbone|all> [qtrain58]  heads again with trainer v2 (the v1 heads went NaN within ~100
@@ -15,11 +16,15 @@
 # Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
 # if a job fails or times out, run the same command again and it continues where it stopped.
 # backbone: ettin400 | ettin150 | ettin1b | qwen06 | qwen4b | qwen8b | bgem3 | gtemb   (seldev screen picked ettin400: raw MRR@10 0.670)
+#           stack = stacked features of ettin400 + qwen4b (the best reranker of each family), ranking ettin400's; its jobs
+#           build work/features/stack-ettin400-qwen4b from the two caches first (CPU, resumes; qtrain only)
 source "$(dirname "$0")/env.sh"
 feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo ettin-reranker-150m-v1-L512;;
                     ettin1b) echo ettin-reranker-1b-v1-L512;; qwen06) echo qwen3-reranker-0.6b-L512;;
                     qwen4b) echo qwen3-reranker-4b-L512;; qwen8b) echo qwen3-reranker-8b-L512;;
-                    bgem3) echo bge-reranker-v2-m3-L512;; gtemb) echo gte-reranker-modernbert-base-L512;; *) return 1;; esac; }
+                    bgem3) echo bge-reranker-v2-m3-L512;; gtemb) echo gte-reranker-modernbert-base-L512;;
+                    stack) echo stack-ettin400-qwen4b;; *) return 1;; esac; }
+has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
 NEED=5574158      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
 submit() {  # tag time stage arg
@@ -36,11 +41,11 @@ submit() {  # tag time stage arg
 case $1 in
   heads) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
-           [ -s $W/work/features/$f/$TR/scores.npy ] || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
+           has $f $TR || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
            submit q1-$b$SUF 10:00:00 heads $f; done ;;
   retrain) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
-           [ -s $W/work/features/$f/$TR/scores.npy ] || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
+           has $f $TR || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
            submit q6-$b$SUF 10:00:00 heads $f; done ;;
   teach) SPL=${2:-"qtrain calib seldev"}; H=4:00:00; [[ "$SPL" == *qtrain58* ]] && H=16:00:00; [ "$SPL" = extra ] && H=5:00:00
          for t in laya laya-typed; do submit qt-$t$([ "$SPL" = "qtrain calib seldev" ] || echo "-${SPL// /-}") $H teach "$t $SPL"; done ;;
@@ -49,13 +54,13 @@ case $1 in
          [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }
          submit q2-$2$SUF 10:00:00 ext $f ;;
   apply) f=$(feat $2) || { echo "usage: qstage.sh apply <backbone>"; exit 1; }
-         [ -s $W/work/features/$f/x-scifact/scores.npy ] || [ -n "$AFTER" ] || { echo "$2: run 'qcache.sh $2 extra' first"; exit 1; }
+         has $f x-scifact || [ -n "$AFTER" ] || { echo "$2: run 'qcache.sh $2 extra' first"; exit 1; }
          submit q3-$2 6:00:00 apply $f ;;
   rank)  f=$(feat $2) || { echo "usage: qstage.sh rank <backbone> [qtrain58]"; exit 1; }
          D=$f; [ "$TR" = qtrain ] || D=$f+$TR
          [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }
          submit q5-$2$SUF 4:00:00 heads $f ;;
-  report) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b bgem3 gtemb" || echo $2); do
+  report) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b bgem3 gtemb stack" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
            [ -f $W/work/q/$f/labels_summary.json ] || { echo "$b: no heads yet"; continue; }
            rm -rf $W/out/q4-$b; submit q4-$b 2:00:00 report $f; done ;;

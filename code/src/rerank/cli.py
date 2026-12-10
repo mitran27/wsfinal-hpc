@@ -251,6 +251,17 @@ def cmd_qteach(cfg, args):
         print(score_split(cfg, t, s, args.batch_size, args.limit))
 
 
+def cmd_qrrteach(cfg, args):
+    from rerank.q.teachers import build_reranker_teachers
+    from rerank.q.teachers import RR_POOL
+    _print(build_reranker_teachers(cfg, tuple(args.tags) if args.tags else RR_POOL))
+
+
+def cmd_qstack(cfg, args):
+    from rerank.q.stack import build
+    _print(build(cfg, args.name, tuple(args.parts) if args.parts else None))
+
+
 def cmd_qscreen(cfg, args):
     from rerank.q.teachers import screen
     _print(screen(cfg))
@@ -444,6 +455,13 @@ def main(argv=None) -> None:
     s.add_argument("--batch-size", type=int, default=64); s.add_argument("--limit", type=int)
     s.set_defaults(fn=cmd_qteach)
     s = sub.add_parser("qscreen", help="teacher eligibility on calib/seldev"); s.set_defaults(fn=cmd_qscreen)
+    s = sub.add_parser("qrrteach", help="the screened frozen rerankers as soft-label teachers (CPU, from cached scores)")
+    s.add_argument("--tags", nargs="+", help="feature tags (default: rerank.q.teachers.RR_POOL)")
+    s.set_defaults(fn=cmd_qrrteach)
+    s = sub.add_parser("qstack", help="stacked features of two cached rerankers as one backbone (CPU)")
+    s.add_argument("name", help="e.g. stack-ettin400-qwen4b (rerank.q.stack.STACKS)")
+    s.add_argument("--parts", nargs=2, metavar=("A", "B"), help="feature tags; A gives the score and the ranking")
+    s.set_defaults(fn=cmd_qstack)
     s = sub.add_parser("qext", help="LayaRanker-Q stages 2-3: distillation, RLCD and matched continuations")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
     s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")

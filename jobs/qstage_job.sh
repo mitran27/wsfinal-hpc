@@ -18,13 +18,17 @@ report_all() {   # build the LayaRanker-Q report on Torch for each training samp
     [ -f "$W/work/q/$d/labels_summary.json" ] || continue
     rerank q-report --backbone "$d" > "$O/report_$d.txt" 2>&1 && echo "report $d built" | tee -a $LOG || echo "report $d FAILED (see report_$d.txt)" | tee -a $LOG
     [ -d "$W/work/q/$d/report" ] && { mkdir -p "$O/report/$d"; cp -r "$W/work/q/$d/report/." "$O/report/$d/"; }
-    for m in distill_dec:ens attn_indep_dec:ens attn_rank_rcr:ens; do   # usable model folders (rerank qdecide):
-      # the Laya-taught decision head, the labels-only one, the candidate-aware ranker; each a seed ensemble + calibration
+    for m in distill_dec:ens distill_rr:ens attn_indep_dec:ens attn_rank_rcr:ens; do   # usable model folders (rerank qdecide):
+      # the decision head taught by Laya / by the other rerankers / labels only, the candidate-aware ranker;
+      # each a seed ensemble + calibration
       rerank qbundle --backbone "$d" --model "$m" "$O/bundles/$d/${m/:/-}" >> "$O/report_$d.txt" 2>&1 \
         && echo "model folder $d/${m/:/-} built" | tee -a $LOG || echo "model folder $d/$m not built (see report_$d.txt)" | tee -a $LOG
     done
   done; }
 RC=0
+if [[ $QARG == stack-* ]] && [ "$QSTAGE" != report ]; then   # stacked features from the two cached rerankers (CPU, resumes)
+  run qstack $QARG || QSTAGE=nostack
+fi
 case $QSTAGE in
   heads) run qheads --backbone $QARG || RC=1
          run qpick > /dev/null; cp $W/work/q/pick.json $O/ 2>/dev/null
@@ -37,7 +41,8 @@ case $QSTAGE in
          run qteach $T "$@" --batch-size 128 || RC=1
          mkdir -p $O/teachers/$T; for s in "$@"; do cp $W/work/teachers/$T/$s.* $O/teachers/$T/ 2>/dev/null; done
          [ "$*" = extra ] && cp $W/work/teachers/$T/x-*.* $W/work/teachers/$T/*-dense.* $W/work/teachers/$T/*-hybrid.* $O/teachers/$T/ 2>/dev/null ;;
-  ext)   run qscreen || RC=1
+  ext)   run qrrteach || echo "reranker teachers not built: distill_rr is skipped" | tee -a $LOG   # CPU, from cached scores
+         run qscreen || RC=1
          [ $RC = 0 ] && { run qext --backbone $QARG || RC=1; }
          mkdir -p $O/q $O/teachers; cp $W/work/teachers/screen.json $O/teachers/ 2>/dev/null
          cp -r "$W/work/q/$D" $O/q/ ;;
@@ -46,6 +51,7 @@ case $QSTAGE in
              -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done )
          report_all ;;
   report) report_all ;;
+  nostack) echo "STOPPED: the stacked features $QARG were not built (see above)" | tee -a $LOG; RC=1 ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
 esac
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
