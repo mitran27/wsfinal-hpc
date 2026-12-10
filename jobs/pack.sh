@@ -1,8 +1,12 @@
 #!/bin/bash
 # Small results zip for download: reports (tables, results.json, figures), JSON summaries, logs, job status.
 # No head outputs or caches. Usage: bash jobs/pack.sh   ->  ~/qresults.zip  (download it in OOD Files)
+#        bash jobs/pack.sh bundles  ->  ~/qbundles.zip: the usable model folders (heads, calibration, calib export)
 source "$(dirname "$0")/env.sh"
 cd $W/out || exit 1
+if [ "$1" = bundles ]; then
+  rm -f ~/qbundles.zip; find q*/bundles -type f 2>/dev/null | zip -0 -q ~/qbundles.zip -@; ls -lh ~/qbundles.zip; exit 0
+fi
 { echo "# status $(date '+%F %H:%M')"; for d in q*/; do d=${d%/}
     if [ -f $d/job.json ]; then grep -q '"rc": 0' $d/job.json && s=DONE || s=FAILED; else s=RUNNING/KILLED; fi
     printf '%-28s %-14s %s\n' $d $s "$(grep -o '"a100_hours": [0-9.]*' $d/job.json 2>/dev/null | cut -d' ' -f2)"; done

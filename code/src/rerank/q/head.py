@@ -18,6 +18,7 @@ Variants
                calibration loss uses: regression-compatible ranking (Bai et al., CIKM 2023), so the two losses share a minimiser
 - attn_indep_dec attn_indep plus a decision loss: a softmax over cut positions k = 0..n scored by the model's own expected
                F1 (temperature DEC_TAU), loss = - E_pi[true F1(k)] (Choppy, Bahri et al. 2020); selected on seldev F1
+- attn_indep_dec_xl  attn_indep_dec at width 512, 8 heads, FFN 2048, 2 blocks (~8x the parameters): head scaling
 - attn_hurdle_score  feature ablation (Choppy-style, Bahri et al. 2020): attn_hurdle that sees only the raw scores r_i
                (the reranker vectors h_i are zeroed), so any gain of attn_hurdle over it comes from h_i
 - attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
@@ -41,13 +42,14 @@ from torch.nn import functional as F
 from rerank.models.head import CandidateBlock
 
 VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank",
-            "attn_rank_rcr", "attn_indep_dec")
-INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec")       # no hurdle: a := u, p_i := b_i
+            "attn_rank_rcr", "attn_indep_dec", "attn_indep_dec_xl")
+INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl")   # no hurdle: a := u, p_i := b_i
 RCR = ("attn_rank_rcr",)        # listwise term on the head's own sigmoid probabilities (Bai et al., CIKM 2023)
-DECISION = ("attn_indep_dec",)  # + Choppy-style expected-F1 loss over cut positions (Bahri et al., SIGIR 2020)
+DECISION = ("attn_indep_dec", "attn_indep_dec_xl")  # + Choppy-style expected-F1 loss over cut positions (Bahri et al. 2020)
+SIZES = {"attn_indep_dec_xl": (512, 8, 2048)}               # (width, heads, ff width): the head-scaling ablation
 FFN = ("ffn_hurdle", "ffn_indep")                           # no candidate attention (each passage alone)
 RANKERS = ("attn_rank", "attn_rank_rcr")                    # variants that may change the order
-BLOCKS = {"attn_hurdle_b2": 2}
+BLOCKS = {"attn_hurdle_b2": 2, "attn_indep_dec_xl": 2}
 
 
 def softplus_inv(x: float) -> float:
@@ -74,6 +76,7 @@ class QHead(nn.Module):
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
         self.variant = variant
+        width, heads, ff_width = SIZES.get(variant, (width, heads, ff_width))
         self.hurdle = variant not in INDEP
         self.proj = nn.Linear(in_dim + 1, width)                 # h_i plus the standardised raw score
         self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant not in FFN)

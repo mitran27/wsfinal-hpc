@@ -251,6 +251,11 @@ def cmd_qteach(cfg, args):
         print(score_split(cfg, t, s, args.batch_size, args.limit))
 
 
+def cmd_qrrteach(cfg, args):
+    from rerank.q.teachers import build_reranker_teachers
+    _print(build_reranker_teachers(cfg))
+
+
 def cmd_qscreen(cfg, args):
     from rerank.q.teachers import screen
     _print(screen(cfg))
@@ -266,6 +271,58 @@ def cmd_qapply(cfg, args):
     from rerank.models.backbone import pick_device
     from rerank.q.apply import stage_apply
     _print(stage_apply(cfg, _q_backbone(cfg, args.backbone), pick_device()))
+
+
+def cmd_qbundle(cfg, args):
+    from rerank.q.predict import build_bundle
+    _print(build_bundle(cfg, cfg.work / "q" / args.backbone, args.model, args.dest, args.calib_split, args.calib_queries))
+
+
+def cmd_qdecide(cfg, args):
+    """Decision reports from a model folder: one query + a passages TSV, or the first queries of a split."""
+    import numpy as np
+    from rerank.data import io
+    from rerank.q.predict import LayaRankerQ
+    m = LayaRankerQ.load(args.bundle, device=args.device)
+    reports = []
+    if args.query is not None:
+        ps = io.load_collection(args.passages)
+        reports.append(m.predict(args.query, list(ps.values()), list(ps.keys())))
+    else:
+        from rerank.data.extra import collection_path
+        from rerank.data.splits import split_spec
+        cands = io.read_candidates(cfg.candidates_dir / f"{args.split}.tsv")
+        qids = list(cands)[:args.limit]
+        queries = split_spec(cfg, args.split).queries()
+        feat = None
+        if args.cached:                                   # reuse the cached reranker features (checks the head path)
+            from rerank.q.store import Cache
+            tag = m.info["backbone_tag"]
+            feat = Cache(cfg.work / "features" / tag / args.split)
+        else:
+            passages = io.load_collection(collection_path(cfg, args.split), {c.pid for q in qids for c in cands[q]})
+        for q in qids:
+            ids = [c.pid for c in cands[q]]
+            if feat is not None:
+                rows = feat.by_qid[q]
+                if [feat.pids[i] for i in rows] != ids:
+                    raise ValueError(f"cached rows of {q} do not match the candidate file")
+                rep = m.predict(queries[q], [], ids, features=(feat.vec[rows], feat.r[rows]))
+            else:
+                rep = m.predict(queries[q], [passages[i] for i in ids], ids)
+            rep["qid"] = q
+            reports.append(rep)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text("".join(json.dumps(r) + "\n" for r in reports))
+    for r in reports:
+        ql, d = r["query_level"], r["decision"]
+        print(f"[{r.get('qid', '-')}] P(any relevant) {ql['p_any_relevant']:.3f}  E[#relevant] {ql['expected_relevant_count']:.2f}  "
+              f"E[RR] {ql['expected_reciprocal_rank']:.3f}  decision: " + ("ABSTAIN" if d["abstain"] else f"return {d['k']}")
+              + f" (E[F1] {d['expected_f1']:.3f}, confidence {d['confidence']:+.3f})  conformal-90 size "
+              f"{len(r['alternatives']['conformal_0.90']['returned'])}")
+    if not args.out and len(reports) == 1:
+        _print(reports[0])
 
 
 def cmd_xbundle(cfg, args):
@@ -371,6 +428,18 @@ def main(argv=None) -> None:
     s.set_defaults(fn=cmd_qpick)
     s = sub.add_parser("qapply", help="LayaRanker-Q: run every trained head on the extra splits, depth 20/50, shuffles")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qapply)
+    s = sub.add_parser("qbundle", help="LayaRanker-Q model folder: head + backbone config + calibration (from calib)")
+    s.add_argument("--backbone", required=True, help="folder under work/q, e.g. ettin-reranker-400m-v1-L512[+qtrain58]")
+    s.add_argument("--model", required=True, help="model folder (labels-attn_indep_dec-s13), a variant (best seed) or "
+                   "<variant>:ens (every seed, deep ensemble)")
+    s.add_argument("--calib-split", default="calib", help="exported split to fit calibration on (target domain)")
+    s.add_argument("--calib-queries", type=int, help="use only its first N queries (few-shot recalibration)")
+    s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_qbundle)
+    s = sub.add_parser("qdecide", help="LayaRanker-Q decision reports: ranking, probabilities, sets, abstention")
+    s.add_argument("bundle", type=Path); s.add_argument("--query"); s.add_argument("--passages", type=Path)
+    s.add_argument("--split", default="dl19"); s.add_argument("--limit", type=int, default=3)
+    s.add_argument("--cached", action="store_true", help="use cached reranker features of --split")
+    s.add_argument("--device", default="cpu"); s.add_argument("--out", type=Path); s.set_defaults(fn=cmd_qdecide)
     s = sub.add_parser("xbundle", help="build the transfer and dense/hybrid pool splits into one folder for upload")
     s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_xbundle)
     s = sub.add_parser("qheads", help="LayaRanker-Q stage 1: labels-only heads (3 arms x 3 seeds), select, export")
@@ -380,6 +449,8 @@ def main(argv=None) -> None:
     s.add_argument("--batch-size", type=int, default=64); s.add_argument("--limit", type=int)
     s.set_defaults(fn=cmd_qteach)
     s = sub.add_parser("qscreen", help="teacher eligibility on calib/seldev"); s.set_defaults(fn=cmd_qscreen)
+    s = sub.add_parser("qrrteach", help="every cached frozen reranker as a soft-label teacher (CPU, from cached scores)")
+    s.set_defaults(fn=cmd_qrrteach)
     s = sub.add_parser("qext", help="LayaRanker-Q stages 2-3: distillation, RLCD and matched continuations")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
     s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")

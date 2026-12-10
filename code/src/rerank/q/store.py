@@ -161,5 +161,9 @@ class TrainSampler:
 
 
 def write_json(path: Path, obj) -> None:
+    """Atomic (temp file + rename): concurrent Slurm jobs share work/teachers and work/q."""
+    import os
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, indent=2))
+    os.replace(tmp, path)

@@ -209,14 +209,14 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
             skipped += 1
             sched.step()
             if skipped <= 3 or skipped % 100 == 0:
-                log(json.dumps({"step": step, "nonfinite_skipped": skipped, "loss": float(loss), **logs,
+                log(json.dumps({"step": step, "nonfinite_skipped": skipped, "loss": float(loss.detach()), **logs,
                                 **(_nan_probe(head, batch, out, hurdle, teacher) if skipped <= 3 else {})}))
             continue
         opt.step()
         sched.step()
         if (step % EVAL_EVERY == 0 if EVAL_EVERY else step in EVAL_AT) or step == steps:
             sc = selection_score(head, seldev, device, hurdle, calib)
-            hist.append({"step": step, "loss": float(loss), **logs, "nonfinite_skipped": skipped, "seldev_brier": sc[0], "seldev_f1": sc[1],
+            hist.append({"step": step, "loss": float(loss.detach()), **logs, "nonfinite_skipped": skipped, "seldev_brier": sc[0], "seldev_f1": sc[1],
                          **({"seldev_mrr10": sc[2]} if ranker else {})})
             log(json.dumps(hist[-1]))
             if key(sc) < key(best["key"]):
@@ -283,7 +283,7 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
 
 
 # ---------------------------------------------------------------- stages
-def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_rank_rcr", "attn_hurdle_b2",
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr", "attn_hurdle_b2",
                                                          "attn_hurdle_score", "attn_rank")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
@@ -393,8 +393,49 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
     report["rlcd_gate"] = _gate(metas["rlcd"], metas["rcont"])
+    _dec_distillation(cfg, tag, device, caches, report)
     write_json(qdir(cfg, tag) / "extensions.json", report)
     return report
+
+
+def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict) -> None:
+    """Dense soft labels for the decision head: continue each labels-attn_indep_dec seed with the reranker-teacher
+    ensemble (every other cached reranker, Platt-calibrated on calib; RocketQA, Qu et al. 2021: most unjudged top
+    passages of MS MARCO are relevant) vs the same steps without a teacher (cont_dec, the matched control)."""
+    from rerank.q import teachers as T
+    tr = caches["qtrain"]
+    rr = T.targets(cfg, TRAIN, family="rr", exclude=(f"{T.RR}{tag}",))
+    report["rr_teachers"] = rr["teachers"] if rr else []
+    if rr is None:
+        report["dec_distill_gate"] = {"pass": False, "reason": "no eligible reranker teacher"}
+        return
+    if list(rr["pid"]) != list(tr.pids):                    # a data condition, reported rather than failing the job
+        report["dec_distill_gate"] = {"pass": False, "reason": "reranker-teacher rows do not line up with the qtrain cache"}
+        return
+    extra = {"t_rel": rr["t_rel"], "t_grade": rr["t_grade"]}
+    metas = {"distill_dec": [], "cont_dec": []}
+    for seed in SEEDS:
+        mt0 = f"labels-attn_indep_dec-s{seed}"
+        if not (qdir(cfg, tag) / mt0 / "head.pt").exists():
+            continue
+        for mode in ("distill_dec", "cont_dec"):
+            want = report["rr_teachers"] if mode == "distill_dec" else []
+            done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
+            if done is not None and done.get("teachers", []) == want:
+                metas[mode].append(done)
+                continue
+            head, m0 = _load_head(cfg, tag, mt0, tr, device)
+            res = run(head, tr, caches["seldev"], device, "distill" if mode == "distill_dec" else "labels", m0["lr"], seed,
+                      STEPS["distill"], extra if mode == "distill_dec" else None, calib=caches["calib"],
+                      log=lambda s, mode=mode, seed=seed: print(f"[{tag} {mode}-s{seed}] {s}", flush=True))
+            mt = f"{mode}-s{seed}"
+            meta = {"backbone": tag, "model": mt, "variant": "attn_indep_dec", "hurdle": False, "seed": seed,
+                    "lr": m0["lr"], "stage": mode, "start": mt0, "teachers": want,
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
+            export_all(cfg, tag, mt, head, caches, device, meta)
+            metas[mode].append(meta)
+    report["dec_distill_gate"] = (_gate(metas["distill_dec"], metas["cont_dec"]) if metas["distill_dec"]
+                                  else {"pass": False, "reason": "no labels-attn_indep_dec heads"})
 
 
 def pick_backbone(cfg: Config) -> dict:

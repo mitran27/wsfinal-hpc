@@ -51,6 +51,18 @@ class Export:
                 yield i, slice(self.offs[i], self.offs[i + 1])
 
 
+def average_exports(exs: list) -> "Export":
+    """Deep ensemble (Lakshminarayanan et al. 2017; Ovadia et al. 2019) of heads exported on the same pools: mean
+    passage logits, set logits, ranker scores and grade logits."""
+    e0 = exs[0]
+    for e in exs[1:]:
+        if not (np.array_equal(e.offs, e0.offs) and np.array_equal(e.pid, e0.pid)):
+            raise ValueError("ensemble members were exported on different pools")
+    glog = np.mean([e.glog for e in exs], 0) if all(e.glog is not None for e in exs) else None
+    return Export(dict(e0.meta, ensemble=len(exs)), e0.qid, e0.kind, e0.offs, e0.pid, np.mean([e.r for e in exs], 0),
+                  np.mean([e.z for e in exs], 0), e0.grade, np.mean([e.set_logit for e in exs], 0), glog)
+
+
 def sigmoid(x):
     return 1.0 / (1.0 + np.exp(-x))
 
