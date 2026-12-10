@@ -13,7 +13,8 @@ nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
 cp $R/code/configs/pilot.toml $W/configs/pilot.toml
 run() { rerank "$@" 2>&1 | grep -v -i warn | tee -a $LOG; return ${PIPESTATUS[0]}; }
 report_all() {   # build the LayaRanker-Q report on Torch for each training sample of this backbone (CPU; never fails the job)
-  for d in "$QARG" "$QARG+qtrain58"; do
+  local dirs=("$@"); [ ${#dirs[@]} = 0 ] && dirs=("$QARG" "$QARG+qtrain58")
+  for d in "${dirs[@]}"; do
     [ -f "$W/work/q/$d/labels_summary.json" ] || continue
     rerank q-report --backbone "$d" > "$O/report_$d.txt" 2>&1 && echo "report $d built" | tee -a $LOG || echo "report $d FAILED (see report_$d.txt)" | tee -a $LOG
     [ -d "$W/work/q/$d/report" ] && { mkdir -p "$O/report/$d"; cp -r "$W/work/q/$d/report/." "$O/report/$d/"; }
@@ -22,7 +23,10 @@ RC=0
 case $QSTAGE in
   heads) run qheads --backbone $QARG || RC=1
          run qpick > /dev/null; cp $W/work/q/pick.json $O/ 2>/dev/null
-         mkdir -p $O/q; cp -r "$W/work/q/$D" $O/q/ ;;
+         if [[ $TAG == q5-* ]]; then                      # ranker arm only: its models, the summary, the report
+           mkdir -p "$O/q/$D"; cp -r "$W/work/q/$D"/labels-attn_rank-* "$W/work/q/$D/labels_summary.json" "$O/q/$D/" 2>/dev/null
+           report_all "$D"
+         else mkdir -p $O/q; cp -r "$W/work/q/$D" $O/q/; fi ;;
   teach) set -- $QARG; T=$1; shift
          [[ " $* " == *" qtrain58 "* ]] && { cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: no qtrain58 sample (run qcache.sh <b> qtrain58 first)" | tee -a $LOG; exit 7; }; }
          run qteach $T "$@" --batch-size 128 || RC=1

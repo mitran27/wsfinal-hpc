@@ -28,7 +28,7 @@ from rerank.decision import set_scores
 from rerank.q import decide
 
 B_BOOT, B_PERM = 10000, 10000
-ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2")
+ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
 
 
@@ -230,9 +230,16 @@ def conformal(cal_pa: list, test_pa: dict, alphas=(0.10, 0.05)) -> dict:
     return out
 
 
+def _is_ranker(mdir: Path) -> bool:
+    from rerank.q.head import RANKERS
+    m = mdir / "meta.json"
+    return m.exists() and json.loads(m.read_text()).get("variant") in RANKERS
+
+
 def ranking_identical(root: Path, split: str) -> bool:
+    """Every decision head (rankers excluded: they may reorder by design) keeps the frozen reranker's order."""
     ref = None
-    for f in sorted(root.glob(f"*/{split}.npz")):
+    for f in sorted(f for f in root.glob(f"*/{split}.npz") if not _is_ranker(f.parent)):
         d = np.load(f)
         sig = (d["pid"].tobytes(), d["r"].tobytes())
         if ref is None:
@@ -240,6 +247,55 @@ def ranking_identical(root: Path, split: str) -> bool:
         elif sig != ref:
             return False
     return True
+
+
+def _rank_scores(ex: decide.Export, qrels: dict, sparse: bool) -> dict:
+    """Per query of the ordinary pools: MRR@10 (sparse MS MARCO judgments) or nDCG@10 (linear gain, ideal from qrels)."""
+    out = {}
+    for i, sl in ex.pools("ord"):
+        q = str(ex.qid[i])
+        order = decide.ranking(ex.r[sl], ex.pid[sl])[:10]
+        rel = qrels.get(q, {})
+        g = [rel.get(str(pid), 0) for pid in ex.pid[sl][order]]
+        if sparse:
+            hit = [k for k, x in enumerate(g) if x >= 1]
+            out[q] = 1.0 / (hit[0] + 1) if hit else 0.0
+        else:
+            ideal = sorted((x for x in rel.values() if x > 0), reverse=True)[:10]
+            idcg = sum(x / np.log2(k + 2) for k, x in enumerate(ideal))
+            if idcg > 0:
+                out[q] = sum(x / np.log2(k + 2) for k, x in enumerate(g)) / idcg
+    return out
+
+
+def ranking_table(cfg, root: Path, ms: dict) -> dict:
+    """Candidate-aware ranker (attn_rank, seed-averaged per query) vs the frozen reranker's order, on every split."""
+    from rerank.data.splits import split_spec
+    from rerank.q.head import RANKERS
+    rankers = sorted(m for m, meta in ms.items() if meta.get("variant") in RANKERS and meta.get("stage") == "labels")
+    base = next((m for m, meta in sorted(ms.items()) if meta.get("variant") not in RANKERS), None)
+    if not rankers or base is None:
+        return {}
+    splits = sorted({f.stem for f in (root / rankers[0]).glob("*.npz")} - {"calib", "val", "qtrain"})
+    out = {}
+    for s in splits:
+        if not (root / base / f"{s}.npz").exists():
+            continue
+        try:
+            qrels = split_spec(cfg, s.split("@")[0]).qrels()
+        except Exception:                                       # split files not present here
+            continue
+        sparse = s.split("@")[0].split("-")[0] in ("seldev", "dev")
+        raw = _rank_scores(decide.Export.load(root / base / f"{s}.npz"), qrels, sparse)
+        per = [_rank_scores(decide.Export.load(root / m / f"{s}.npz"), qrels, sparse) for m in rankers]
+        qs = sorted(set(raw).intersection(*per))
+        if not qs:
+            continue
+        rk = np.array([np.mean([p[q] for p in per]) for q in qs])
+        rw = np.array([raw[q] for q in qs])
+        out[s] = {"metric": "MRR@10" if sparse else "nDCG@10", "raw": float(rw.mean()), "ranker": float(rk.mean()),
+                  "seeds": [float(np.mean([p[q] for q in qs])) for p in per], **paired(rk - rw)}
+    return out
 
 
 def build(cfg, tag: str) -> dict:
@@ -341,8 +397,17 @@ def build(cfg, tag: str) -> dict:
             tests[k]["p_holm"] = adj[k]
     res["tests"] = tests
     res["extensions"] = _extensions(res, ms)
+    res["ranking"] = ranking_table(cfg, root, ms)
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
-    (out_dir / "tables.md").write_text(tables_md(res, ms))
+    md = tables_md(res, ms)
+    if res["ranking"]:
+        md += ("\n\n## Candidate-aware ranker (attn_rank) vs the frozen reranker's order\n\n"
+               "Seed-averaged per query; paired bootstrap 95% CI and sign-flip p. Selected on seldev MRR@10 only.\n\n"
+               "| split | metric | frozen | attn_rank | diff | 95% CI | p | queries |\n|---|---|---|---|---|---|---|---|\n"
+               + "\n".join(f"| {s} | {r['metric']} | {r['raw']:.4f} | {r['ranker']:.4f} | {r['mean']:+.4f} | "
+                           f"[{r['ci_low']:+.4f}, {r['ci_high']:+.4f}] | {r['p']:.3f} | {r['n']} |"
+                           for s, r in res["ranking"].items()) + "\n")
+    (out_dir / "tables.md").write_text(md)
     try:
         figures(res, per_query, ms, out_dir / "figs")
     except ImportError as e:                                  # tables and results.json are already written
@@ -387,7 +452,7 @@ def _f(x, nd=4):
 
 def tables_md(res: dict, ms: dict) -> str:
     L = [f"# LayaRanker-Q results · backbone `{res['backbone']}`", "",
-         "Ranking is the frozen reranker's in every row (identical runs checked: "
+         "Ranking is the frozen reranker's in every decision-head row; attn_rank may reorder and has its own table below (identical runs checked: "
          + ", ".join(f"{s} {'yes' if v else 'NO'}" for s, v in res["ranking_identical"].items()) + ").", "",
          "## Calibration (TREC DL judged pairs, binary grade ≥ 2)", "",
          "| Model | DL19 Brier raw | DL19 Brier src | DL19 ECE src | DL20 Brier raw | DL20 Brier src | DL20 ECE src | DL20 Brier xfit (DL19→20) |",

@@ -51,24 +51,28 @@ def qdir(cfg: Config, tag: str) -> Path:
 @torch.no_grad()
 def head_outputs(head: QHead, cache: Cache, pools, device, bs: int = 128) -> dict:
     head.eval()
-    z, sl, gl = [], [], []
+    z, sl, gl, re = [], [], [], []
     for i in range(0, len(pools), bs):
         b = cache.batch(pools[i:i + bs], device)
         o = head(b["feats"], b["r"], b["valid"])
         for j, p in enumerate(b["pools"]):
             n = len(p.rows)
             z.append(o["z"][j, :n].float().cpu().numpy())
+            if "r_eff" in o:
+                re.append(o["r_eff"][j, :n].float().cpu().numpy())
             if o.get("grade_logits") is not None:
                 gl.append(o["grade_logits"][j, :n].float().cpu().numpy())
         sl.append(o["set_logit"].float().cpu().numpy())
-    return {"z": z, "set_logit": np.concatenate(sl), "glog": gl}
+    return {"z": z, "set_logit": np.concatenate(sl), "glog": gl, "r_eff": re}
 
 
 def to_export(cache: Cache, pools, outs: dict, meta: dict) -> decide.Export:
     offs = np.cumsum([0] + [len(p.rows) for p in pools])
     rows = np.concatenate([p.rows for p in pools])
     return decide.Export(meta, np.array([p.qid for p in pools]), np.array([p.kind for p in pools]), offs,
-                         np.array(cache.pids)[rows], cache.r[rows], np.concatenate(outs["z"]),
+                         np.array(cache.pids)[rows],
+                         np.concatenate(outs["r_eff"]) if outs.get("r_eff") else cache.r[rows],   # ranker: its own order
+                         np.concatenate(outs["z"]),
                          cache.grades[rows], outs["set_logit"], np.concatenate(outs["glog"]) if outs["glog"] else None)
 
 
@@ -81,7 +85,7 @@ def save_export(ex: decide.Export, path: Path) -> None:
     np.savez_compressed(path, **arrs)                    # pid strings compress ~10x; loads the same
 
 
-def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cache | None = None) -> tuple[float, float]:
+def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cache | None = None) -> tuple:
     """(query-macro passage Brier, mean set F1 of the expected-utility policy) on seldev ordinary pools, after the
     post-hoc intercepts fitted on calib (weak negatives at 0.2 shift raw odds by design; the intercepts undo it)."""
     from rerank.decision import set_scores
@@ -92,13 +96,17 @@ def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cac
         db, da = icp["delta_b"], icp["delta_a"]
     pools = seldev.eval_pools()
     ex = to_export(seldev, pools, head_outputs(head, seldev, pools, device), {})
-    briers, f1s = [], []
+    briers, f1s, rrs = [], [], []
     for i, sl in ex.pools():
         d = decide.decide_pool(ex, i, sl, hurdle, db, da, None)
         y = (ex.grade[sl] >= 1).astype(float)
         briers.append(float(np.mean((d["p"] - y) ** 2)))
         ret = list(d["order"][:d["k"]])
         f1s.append(set_scores(ret, set(np.flatnonzero(y)))["f1"])
+        hit = np.flatnonzero(y[d["order"][:10]] > 0)
+        rrs.append(1.0 / (hit[0] + 1) if len(hit) else 0.0)
+    if getattr(head, "rank_out", None) is not None:              # rankers also report seldev MRR@10 (selection key)
+        return float(np.mean(briers)), float(np.mean(f1s)), float(np.mean(rrs))
     return float(np.mean(briers)), float(np.mean(f1s))
 
 
@@ -110,9 +118,12 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     opt = torch.optim.AdamW([p for p in head.parameters() if p.requires_grad], lr=lr, weight_decay=WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / 100))
     hurdle = head.hurdle
-    br0, f10 = selection_score(head, seldev, device, hurdle, calib)          # the starting point is a candidate too
-    best = {"key": (br0, f10), "state": copy.deepcopy(head.state_dict()), "step": 0}
-    hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10}]
+    ranker = getattr(head, "rank_out", None) is not None
+    sc0 = selection_score(head, seldev, device, hurdle, calib)              # the starting point is a candidate too
+    br0, f10 = sc0[:2]
+    key = (lambda sc: (-round(sc[2], 6), round(sc[0], 6))) if ranker else (lambda sc: (round(sc[0], 6), -sc[1]))
+    best = {"key": sc0, "state": copy.deepcopy(head.state_dict()), "step": 0}
+    hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10, **({"seldev_mrr10": sc0[2]} if ranker else {})}]
     log(json.dumps(hist[-1]))
     teacher = mode in ("distill",) or (mode in ("rlcd", "rcont") and extra is not None)
     for step in range(1, steps + 1):
@@ -156,13 +167,15 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
         opt.step()
         sched.step()
         if (step % EVAL_EVERY == 0 if EVAL_EVERY else step in EVAL_AT) or step == steps:
-            br, f1 = selection_score(head, seldev, device, hurdle, calib)
-            hist.append({"step": step, "loss": float(loss), **logs, "seldev_brier": br, "seldev_f1": f1})
+            sc = selection_score(head, seldev, device, hurdle, calib)
+            hist.append({"step": step, "loss": float(loss), **logs, "seldev_brier": sc[0], "seldev_f1": sc[1],
+                         **({"seldev_mrr10": sc[2]} if ranker else {})})
             log(json.dumps(hist[-1]))
-            if (round(br, 6), -f1) < (round(best["key"][0], 6), -best["key"][1]):
-                best = {"key": (br, f1), "state": copy.deepcopy(head.state_dict()), "step": step}
+            if key(sc) < key(best["key"]):
+                best = {"key": sc, "state": copy.deepcopy(head.state_dict()), "step": step}
     head.load_state_dict(best["state"])
-    return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist}
+    return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist,
+            **({"seldev_mrr10": best["key"][2]} if ranker else {})}
 
 
 # ---------------------------------------------------------------- init, export
@@ -217,7 +230,8 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
 
 
 # ---------------------------------------------------------------- stages
-def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score")) -> dict:
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2",
+                                                         "attn_hurdle_score", "attn_rank")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
     a0, b0 = global_platt(tr)
@@ -236,7 +250,8 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
                 head = new_head(tr, v, seed, init).to(device)
                 res = run(head, tr, caches["seldev"], device, "labels", lr, seed, STEPS["labels"], calib=caches["calib"],
                           log=lambda s: print(f"[{tag} labels-{v}-s{seed} lr={lr}] {s}", flush=True))
-                key = (round(res["seldev_brier"], 6), -res["seldev_f1"])
+                key = ((-round(res["seldev_mrr10"], 6), round(res["seldev_brier"], 6)) if "seldev_mrr10" in res
+                       else (round(res["seldev_brier"], 6), -res["seldev_f1"]))
                 if best is None or key < best[0]:
                     best = (key, lr, res, copy.deepcopy(head.state_dict()))
             _, lr, res, state = best
@@ -244,7 +259,7 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
             head.load_state_dict(state)
             mt = f"labels-{v}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": v != "attn_indep", "seed": seed, "lr": lr,
-                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "seldev_mrr10") if k in res}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             write_json(qdir(cfg, tag) / mt / "history.json", res["history"])
             summary[mt] = meta

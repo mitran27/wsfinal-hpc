@@ -6,6 +6,8 @@
 #   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations -> out/q2-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh apply <backbone>           every trained head on transfer / dense / hybrid pools, depth 20/50,
 #            shuffles, head cost -> out/q3-<backbone>   (needs qcache.sh <backbone> extra)
+#   bash jobs/qstage.sh rank <backbone> [qtrain58]  the candidate-aware ranker arm (attn_rank) on a backbone whose other
+#            heads exist (they are skipped, resume) + its report -> out/q5-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results
 #   AFTER=<jobid[:jobid]> makes the job wait for those jobs to finish OK (the input checks are then skipped).
 # Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
@@ -37,6 +39,10 @@ case $1 in
   apply) f=$(feat $2) || { echo "usage: qstage.sh apply <backbone>"; exit 1; }
          [ -s $W/work/features/$f/x-scifact/scores.npy ] || [ -n "$AFTER" ] || { echo "$2: run 'qcache.sh $2 extra' first"; exit 1; }
          submit q3-$2 6:00:00 apply $f ;;
+  rank)  f=$(feat $2) || { echo "usage: qstage.sh rank <backbone> [qtrain58]"; exit 1; }
+         D=$f; [ "$TR" = qtrain ] || D=$f+$TR
+         [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }
+         submit q5-$2$SUF 4:00:00 heads $f ;;
   report) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b bgem3 gtemb" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
            [ -f $W/work/q/$f/labels_summary.json ] || { echo "$b: no heads yet"; continue; }

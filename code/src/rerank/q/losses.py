@@ -6,6 +6,8 @@ Labels-only (stage 1), losses averaged within each pool, then across pools:
     0.5  x BCE of a               known-positive pools (ord, p1) weight 1; positive-removed pools (p0) label 0 at 0.2;
                                  ordinary pools without a judged positive get no pool label
     0.25 x NLL of the observed positive set under the hurdle model:  -(log a - log u + sum_{i in J+} log b_i)
+Ranker variant (attn_rank) adds W_RANK x listwise softmax cross-entropy of the judged positives over the pool,
+on the standardised residual-adjusted score r'_i.
 Distillation (stage 2) replaces the weak-negative term on rows that carry a teacher target with soft cross-entropy
 toward it (weight SOFT), keeps judged positives as hard targets, and adds RPS on grades when targets exist.
 """
@@ -19,6 +21,7 @@ from rerank.q.head import hurdle_terms
 
 WEAK, MASK_TOP, SOFT = 0.2, 3, 0.5
 W_PASS, W_SET, W_NLL, W_RPS = 1.0, 0.5, 0.25, 0.25
+W_RANK = 1.0                                                     # listwise loss of the attn_rank residual
 
 
 def targets(batch: dict, threshold: int) -> dict:
@@ -88,6 +91,12 @@ def objective(out: dict, batch: dict, threshold: int, hurdle: bool, teacher: boo
             loss_rps = pool_mean(rps, has_g.float())
             loss = loss + W_RPS * loss_rps
             logs["rps"] = float(loss_rps.detach())
+    if "r_eff" in out and hp.any():                              # listwise: -log sum_{pos} softmax(s)_i, per pool
+        sc = (out["r_eff"] / batch["r"].std().clamp(min=1e-6)).masked_fill(~out["valid"], float("-inf"))
+        pos = sc.masked_fill(~(y > 0), float("-inf"))
+        loss_rank = (torch.logsumexp(sc[hp], 1) - torch.logsumexp(pos[hp], 1)).mean()
+        loss = loss + W_RANK * loss_rank
+        logs["rank"] = float(loss_rank.detach())
     logs.update({"pass": float(loss_pass.detach()), "set": float(loss_set.detach()), "nll": float(loss_nll.detach())})
     return loss, logs, h, t
 

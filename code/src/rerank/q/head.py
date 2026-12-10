@@ -18,7 +18,11 @@ Variants
 - attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
                blocks for re-ranking because of overfitting; our Sprint 2b depth screen found +0.0006)
 
-Ranking never changes: alpha > 0, so b_i, p_i are increasing in r_i within a pool.
+- attn_rank    candidate-aware RANKER: attn_hurdle plus a per-passage residual on the reranker score,
+               r'_i = r_i + r_std * w . o_i (zero-initialised, so training starts at the frozen ranking), trained with
+               an extra listwise softmax loss and selected on seldev MRR@10. The hurdle uses r'_i, so its calibrated
+               probabilities and return counts follow the new order (a decision-aware, calibrated, candidate-aware ranker).
+Ranking never changes for the other variants: alpha > 0, so b_i, p_i are increasing in r_i within a pool.
 """
 
 from __future__ import annotations
@@ -31,7 +35,8 @@ from torch.nn import functional as F
 
 from rerank.models.head import CandidateBlock
 
-VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score")
+VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
+RANKERS = ("attn_rank",)                                     # variants that may change the order
 BLOCKS = {"attn_hurdle_b2": 2}
 
 
@@ -62,6 +67,11 @@ class QHead(nn.Module):
         self.pool_out = nn.Linear(width + 1, 3)                  # [alpha_raw, beta, set_logit] from [SET] + log n
         nn.init.zeros_(self.pool_out.weight)
         self.grade_out = nn.Linear(width, 2) if grades else None # logits of d_i = P(g=1|g<2), e_i = P(g=3|g>=2)
+        self.rank_out = None
+        if variant in RANKERS:                                   # residual on the reranker score, starts at zero
+            self.rank_out = nn.Linear(width, 1)
+            nn.init.zeros_(self.rank_out.weight)
+            nn.init.zeros_(self.rank_out.bias)
         self.register_buffer("r_mean", torch.zeros(()))
         self.register_buffer("r_std", torch.ones(()))
 
@@ -99,6 +109,9 @@ class QHead(nn.Module):
         alpha = F.softplus(po[:, 0])
         beta = po[:, 1]
         res = {"alpha": alpha, "beta": beta, "set_logit": po[:, 2], "valid": valid, "r": r}
+        if self.rank_out is not None:
+            r = r + self.r_std * self.rank_out(out).squeeze(-1)
+            res["r_eff"] = r
         res["z"] = alpha[:, None] * r + beta[:, None]           # auxiliary logit per passage
         if self.grade_out is not None:
             res["grade_logits"] = self.grade_out(out)
