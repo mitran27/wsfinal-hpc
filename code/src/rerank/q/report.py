@@ -9,7 +9,10 @@ Primary tests (labels-only, 3 seeds, seed-averaged per query, Holm over the two)
     T1  attn_hurdle vs ffn_hurdle, binary Brier on pooled DL19+DL20 judged pairs (source-calibrated)
     T2  attn_hurdle vs attn_indep, decision F1 (cap 10) on fully judged DL subpools (source-calibrated)
 Secondary (reported, outside the Holm family): A1 depth ablation, attn_hurdle_b2 vs attn_hurdle on the T1 metric;
-A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style) on the T1 metric.
+A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style) on the T1 metric;
+A3 candidate awareness for the independent arm, attn_indep vs ffn_indep on the T1 metric (added after the hurdle arms
+failed to improve on their initialisation; reported as exploratory).
+Heads read each pool's top-32 rows by raw score (train.WINDOW, the largest training pool); see train.head_outputs.
 Baselines from the literature (computed here, CPU): raw + Platt and raw + isotonic probabilities; best fixed k
 (chosen on calib) and oracle k for ranked list truncation (Meng et al., SIGIR 2024); reference-free abstention
 signals top score, top-1 minus top-2 margin and score spread (Gisserot-Boukhlef et al., 2024); split-conformal
@@ -28,7 +31,7 @@ from rerank.decision import set_scores
 from rerank.q import decide
 
 B_BOOT, B_PERM = 10000, 10000
-ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
+ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
 
 
@@ -381,7 +384,8 @@ def build(cfg, tag: str) -> dict:
     for name, (a, b, kind, key, sign) in {"T1_brier_attn_vs_ffn": ("attn_hurdle", "ffn_hurdle", "ord", "brier_judged", -1),
                                           "T2_f1_hurdle_vs_indep": ("attn_hurdle", "attn_indep", "sub", "f1_ef1", 1),
                                           "A1_brier_2blocks_vs_1": ("attn_hurdle_b2", "attn_hurdle", "ord", "brier_judged", -1),
-                                          "A2_brier_features_vs_scores": ("attn_hurdle", "attn_hurdle_score", "ord", "brier_judged", -1)}.items():
+                                          "A2_brier_features_vs_scores": ("attn_hurdle", "attn_hurdle_score", "ord", "brier_judged", -1),
+                                          "A3_brier_attn_vs_ffn_indep": ("attn_indep", "ffn_indep", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -510,7 +514,7 @@ def tables_md(res: dict, ms: dict) -> str:
         for tgt, row in e.get("conformal", {}).items():
             c = lambda sp: (f"{_f(row[sp]['coverage'],3)} / {_f(row[sp]['mean_set_size'],1)}" if sp in row else "—")
             L.append(f"| {m} | {tgt} | {c('dev')} | {c('dl19')} | {c('dl20')} |")
-    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth / A2 feature ablations secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth / A2 feature / A3 independent-arm attention ablations secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "
@@ -521,6 +525,17 @@ def tables_md(res: dict, ms: dict) -> str:
     for st, r in res["extensions"].items():
         L.append(f"| {st} | {_f(r['seldev_brier_sel'],5)} | {_f(r['seldev_f1_sel'],3)} | {_f(r['dl19_brier'])} | "
                  f"{_f(r['dl20_brier'])} | {_f(r['dl19_sub_f1'],3)} | {_f(r['dl20_sub_f1'],3)} |")
+    L += ["", "## Training diagnostics (did each head move off its Platt initialisation?)", "",
+          "| Arm / stage | runs | trainer | lr | best step (mean) | runs kept at step 0 | skipped non-finite steps | seldev Brier (selected) |",
+          "|---|---|---|---|---|---|---|---|"]
+    groups = defaultdict(list)
+    for m, meta in ms.items():
+        groups[meta.get("variant", "?") if meta.get("stage") == "labels" else meta.get("stage", "?")].append(meta)
+    for g, metas in groups.items():
+        bs = [mm.get("best_step") for mm in metas if mm.get("best_step") is not None]
+        L.append(f"| {g} | {len(metas)} | {sorted({mm.get('trainer', 1) for mm in metas})} | {sorted({mm.get('lr') for mm in metas})} | "
+                 f"{_f(float(np.mean(bs)) if bs else None, 0)} | {sum(b == 0 for b in bs)} | "
+                 f"{sum(mm.get('nonfinite_steps', 0) or 0 for mm in metas)} | {_f(float(np.mean([mm['seldev_brier'] for mm in metas])), 5)} |")
     return "\n".join(L) + "\n"
 
 

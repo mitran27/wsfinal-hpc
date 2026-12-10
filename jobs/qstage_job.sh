@@ -26,7 +26,7 @@ case $QSTAGE in
          if [[ $TAG == q5-* ]]; then                      # ranker arm only: its models, the summary, the report
            mkdir -p "$O/q/$D"; cp -r "$W/work/q/$D"/labels-attn_rank-* "$W/work/q/$D/labels_summary.json" "$O/q/$D/" 2>/dev/null
            report_all "$D"
-         else mkdir -p $O/q; cp -r "$W/work/q/$D" $O/q/; fi ;;
+         else mkdir -p $O/q; cp -r "$W/work/q/$D" $O/q/; [[ $TAG == q6-* ]] && report_all "$D"; fi ;;
   teach) set -- $QARG; T=$1; shift
          [[ " $* " == *" qtrain58 "* ]] && { cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: no qtrain58 sample (run qcache.sh <b> qtrain58 first)" | tee -a $LOG; exit 7; }; }
          run qteach $T "$@" --batch-size 128 || RC=1

@@ -3,8 +3,9 @@
 # dependencies, so one paste runs the whole chain. Safe to re-run: finished jobs are skipped, queued ones reused.
 #   bash jobs/qwave.sh
 # Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
-#   existing backbones (heads trained):  qcache <b> extra   ext <b> [+ qtrain58]   rank <b> [+ qtrain58]  ->  apply <b>
-#   new backbones bgem3, gtemb:          qcache <b>  ->  heads <b> (all 6 arms incl. attn_rank)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
+#   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN, 7 arms)  ->  ext <b> [+ qtrain58]
+#                         qcache <b> extra  ->  apply <b> (after ext)
+#   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (7 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
 source "$(dirname "$0")/env.sh"
 cd $R
@@ -18,14 +19,21 @@ if [ ! -s $W/work/external/scifact/passages.tsv ]; then          # transfer bund
 fi
 [ -s $W/work/external/scifact/passages.tsv ] || { echo "STOP: transfer bundle missing (git pull?)"; exit 1; }
 
+# 1) heads again with trainer v2, then extensions from them (submitted first: everything in the report needs them)
 for b in ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b; do
-  echo "== $b"
+  echo "== $b: retrain heads -> ext"
+  H=$(AFTER= go q6-$b bash jobs/qstage.sh retrain $b)
+  E=$(AFTER=$H go q2-$b bash jobs/qstage.sh ext $b)
+  E58=""; case $b in ettin400|qwen4b)
+    H58=$(AFTER= go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58)
+    E58=$(AFTER=$H58 go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58);; esac
+  printf -v "EXT_$b" %s "$(dep $E $E58)"                        # per-backbone ext job ids (bash 3 safe)
+done
+# 2) transfer / pool-robustness caches, then every head on them
+for b in ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b; do
+  echo "== $b: transfer caches -> apply"
   X=$(AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra)
-  E=$(AFTER= go q2-$b bash jobs/qstage.sh ext $b)
-  E58=""; case $b in ettin400|qwen4b) E58=$(AFTER= go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58);; esac
-  K=$(AFTER= go q5-$b bash jobs/qstage.sh rank $b)
-  K58=""; case $b in ettin400|qwen4b) K58=$(AFTER= go q5-$b-qtrain58 bash jobs/qstage.sh rank $b qtrain58);; esac
-  AFTER=$(dep $X $E $E58 $K $K58) go q3-$b bash jobs/qstage.sh apply $b > /dev/null
+  v=EXT_$b; AFTER=$(dep $X ${!v}) go q3-$b bash jobs/qstage.sh apply $b > /dev/null
 done
 for b in bgem3 gtemb; do
   echo "== $b (new backbone)"

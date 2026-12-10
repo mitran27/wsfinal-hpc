@@ -13,6 +13,7 @@ Variants
 - attn_indep   same block, no hurdle: a := u, p_i := b_i
 - ffn_hurdle   the same block with attention replaced by a parameter-matched FFN (each passage alone);
                the pool summary is the masked mean of the passage outputs (plus a learned [SET] vector)
+- ffn_indep    attn_indep without candidate attention: the candidate-awareness control for the independent arm
 - attn_hurdle_score  feature ablation (Choppy-style, Bahri et al. 2020): attn_hurdle that sees only the raw scores r_i
                (the reranker vectors h_i are zeroed), so any gain of attn_hurdle over it comes from h_i
 - attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
@@ -35,7 +36,9 @@ from torch.nn import functional as F
 
 from rerank.models.head import CandidateBlock
 
-VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
+VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
+INDEP = ("attn_indep", "ffn_indep")                         # no hurdle: a := u, p_i := b_i
+FFN = ("ffn_hurdle", "ffn_indep")                           # no candidate attention (each passage alone)
 RANKERS = ("attn_rank",)                                     # variants that may change the order
 BLOCKS = {"attn_hurdle_b2": 2}
 
@@ -45,9 +48,16 @@ def softplus_inv(x: float) -> float:
 
 
 def log1mexp(x: torch.Tensor) -> torch.Tensor:
-    """log(1 - exp(x)) for x <= 0, stable on both sides of -ln 2."""
+    """log(1 - exp(x)) for x <= 0, stable on both sides of -ln 2, with finite gradients everywhere.
+
+    torch.where differentiates both branches, so each branch only ever sees inputs that are safe for it: in float32
+    exp(x) rounds to 1 for x > -3e-8, and the unused log1p branch's infinite gradient times 0 was NaN. That NaN'd
+    every head on the cluster once a pool had all b_j tiny (log prod(1 - b_j) ~ -1e-9)."""
     x = x.clamp(max=-1e-12)
-    return torch.where(x > -math.log(2), torch.log(-torch.expm1(x)), torch.log1p(-torch.exp(x)))
+    near = x > -math.log(2)
+    a = torch.where(near, x, torch.full_like(x, -1.0))
+    b = torch.where(near, torch.full_like(x, -1.0), x)
+    return torch.where(near, torch.log(-torch.expm1(a)), torch.log1p(-torch.exp(b)))
 
 
 class QHead(nn.Module):
@@ -57,9 +67,9 @@ class QHead(nn.Module):
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {VARIANTS}")
         self.variant = variant
-        self.hurdle = variant != "attn_indep"
+        self.hurdle = variant not in INDEP
         self.proj = nn.Linear(in_dim + 1, width)                 # h_i plus the standardised raw score
-        self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant != "ffn_hurdle")
+        self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant not in FFN)
         self.extra = nn.ModuleList(CandidateBlock(width, heads, ff_width, dropout, attention=True)
                                    for _ in range(BLOCKS.get(variant, 1) - 1))
         self.norm = nn.LayerNorm(width)
@@ -92,7 +102,7 @@ class QHead(nn.Module):
             feats = torch.zeros_like(feats)
         x = self.proj(torch.cat([feats, rz.unsqueeze(-1)], -1))
         n = x.shape[1]
-        if self.variant == "ffn_hurdle":
+        if self.variant in FFN:
             out = self.norm(self.block(x, valid))
             w = valid.unsqueeze(-1).to(out.dtype)
             pool = (out * w).sum(1) / w.sum(1).clamp(min=1) + self.set_vec

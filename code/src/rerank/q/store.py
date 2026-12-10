@@ -50,6 +50,19 @@ class Cache:
         if len(self.pids) != len(self.r) or len(self.r) != len(self.vec):
             raise ValueError(f"{self.dir}: pairs {len(self.pids)}, scores {len(self.r)}, vectors {len(self.vec)}")
         self.dim = int(self.vec.shape[1])
+        bad = 0                                                  # float16 storage: activations > 65504 become inf
+        for s in range(0, len(self.vec), 65536):
+            chunk = self.vec[s:s + 65536]
+            m = ~np.isfinite(chunk)
+            if m.any():
+                if not self.vec.flags.writeable:
+                    self.vec = np.array(self.vec)
+                    chunk = self.vec[s:s + 65536]
+                chunk[m] = 0
+                bad += int(m.sum())
+        if bad:
+            print(f"[cache {self.dir.name}] {bad} non-finite feature values set to 0", flush=True)
+        self.nonfinite = bad
         self.device = device
         self.tvec = torch.from_numpy(self.vec) if device is None else torch.from_numpy(self.vec).to(device)
         self.tr = torch.from_numpy(self.r) if device is None else torch.from_numpy(self.r).to(device)

@@ -18,12 +18,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn import functional as F
 
 from rerank.config import Config
 from rerank.q import decide
-from rerank.q.head import QHead, hurdle_terms
+from rerank.q.head import INDEP, QHead, hurdle_terms
 from rerank.q.losses import SOFT, brier_terms, objective, targets
-from rerank.q.store import Cache, TrainSampler, write_json
+from rerank.q.store import Cache, Pool, TrainSampler, write_json
 
 SEEDS = (13, 14, 15, 16, 17)
 LRS = (1e-4, 3e-4)
@@ -31,6 +32,9 @@ STEPS = {"labels": 3000, "distill": 2000, "cont": 2000, "rlcd": 1000, "rcont": 1
 EVAL_AT = {50, 100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000}   # dense early: CPU preflight overfit after ~100 steps
 EVAL_EVERY = 0                                    # > 0 replaces EVAL_AT with a fixed interval (smoke runs)
 WEIGHT_DECAY = 0.05
+WINDOW = 32       # decision window: top rows by raw score the head reads at eval (= largest training pool)
+TRAINER = 2      # 2: gradient-safe log1mexp (v1 heads went NaN within ~100 steps and kept their step-0 init); resume
+                 # only reuses outputs written by the same trainer version
 QUERIES_PER_STEP = 64
 SIGMA, K_SAMPLES, KL_W = 0.15, 4, 0.1
 EVAL_SPLITS = ("seldev", "calib", "val", "dev", "dl19", "dl20")
@@ -50,18 +54,29 @@ def qdir(cfg: Config, tag: str) -> Path:
 # ---------------------------------------------------------------- forward over pools
 @torch.no_grad()
 def head_outputs(head: QHead, cache: Cache, pools, device, bs: int = 128) -> dict:
+    """Pool outputs on a pool's top-WINDOW rows by raw score (the head never trains on more than 32 candidates, and on
+    CPU preflight a head read on 100-deep pools lost what it learned); z = alpha * r + beta then covers every row.
+    Rankers move only window rows; grade logits outside the window are NaN (stored, never used)."""
     head.eval()
     z, sl, gl, re = [], [], [], []
     for i in range(0, len(pools), bs):
-        b = cache.batch(pools[i:i + bs], device)
+        chunk = pools[i:i + bs]
+        wins = [np.sort(np.argsort(-cache.r[p.rows], kind="stable")[:WINDOW]) for p in chunk]
+        b = cache.batch([Pool(p.qid, p.kind, p.rows[w]) for p, w in zip(chunk, wins)], device)
         o = head(b["feats"], b["r"], b["valid"])
-        for j, p in enumerate(b["pools"]):
-            n = len(p.rows)
-            z.append(o["z"][j, :n].float().cpu().numpy())
+        alpha, beta = o["alpha"].float().cpu().numpy(), o["beta"].float().cpu().numpy()
+        for j, (p, w) in enumerate(zip(chunk, wins)):
+            m = len(w)
+            r_all = cache.r[p.rows].astype(np.float32)
             if "r_eff" in o:
-                re.append(o["r_eff"][j, :n].float().cpu().numpy())
+                r_all = r_all.copy()
+                r_all[w] = o["r_eff"][j, :m].float().cpu().numpy()
+                re.append(r_all)
+            z.append((alpha[j] * r_all + beta[j]).astype(np.float32))
             if o.get("grade_logits") is not None:
-                gl.append(o["grade_logits"][j, :n].float().cpu().numpy())
+                g = np.full((len(p.rows), 2), np.nan, np.float32)
+                g[w] = o["grade_logits"][j, :m].float().cpu().numpy()
+                gl.append(g)
         sl.append(o["set_logit"].float().cpu().numpy())
     return {"z": z, "set_logit": np.concatenate(sl), "glog": gl, "r_eff": re}
 
@@ -110,6 +125,28 @@ def selection_score(head: QHead, seldev: Cache, device, hurdle: bool, calib: Cac
     return float(np.mean(briers)), float(np.mean(f1s))
 
 
+def _nan_probe(head: QHead, batch: dict, out: dict, hurdle: bool, teacher: bool) -> dict:
+    """Where a non-finite step came from: input/forward checks, then the backward op named by anomaly mode."""
+    v = batch["valid"]
+    info = {"feats_finite": bool(torch.isfinite(batch["feats"][v]).all()), "z_finite": bool(torch.isfinite(out["z"][v]).all()),
+            "z_min": float(out["z"][v].min()), "z_max": float(out["z"][v].max()),
+            "set_logit_range": [float(out["set_logit"].min()), float(out["set_logit"].max())],
+            "alpha_max": float(out["alpha"].max())}
+    with torch.no_grad():
+        le = F.logsigmoid(-out["z"]).masked_fill(~v, 0.0).sum(1)
+        info["log_empty_max"] = float(le.max())
+    try:
+        with torch.autograd.detect_anomaly(check_nan=True):
+            o = head(batch["feats"], batch["r"], batch["valid"])
+            l, _, _, _ = objective(o, batch, 1, hurdle, teacher=teacher)
+            l.backward()
+        info["anomaly"] = "none on replay (dropout differs)"
+    except RuntimeError as e:
+        info["anomaly"] = str(e).splitlines()[0][:240]
+    head.zero_grad()
+    return info
+
+
 # ---------------------------------------------------------------- one training run
 def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, seed: int, steps: int,
         extra: dict | None = None, ref: QHead | None = None, log=print, calib: Cache | None = None) -> dict:
@@ -126,6 +163,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10, **({"seldev_mrr10": sc0[2]} if ranker else {})}]
     log(json.dumps(hist[-1]))
     teacher = mode in ("distill",) or (mode in ("rlcd", "rcont") and extra is not None)
+    skipped = 0                                                             # non-finite steps, never applied
     for step in range(1, steps + 1):
         head.train()
         batch = train.batch(sampler.pools(QUERIES_PER_STEP), device, extra)
@@ -163,18 +201,27 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
                 logs.update(rl=float(rl), kl=float(kl), reward=float(R.mean()))
         opt.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+        gnorm = torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
+        if not (torch.isfinite(loss) and torch.isfinite(gnorm)):            # safety net: never apply a NaN update
+            opt.zero_grad()
+            skipped += 1
+            sched.step()
+            if skipped <= 3 or skipped % 100 == 0:
+                log(json.dumps({"step": step, "nonfinite_skipped": skipped, "loss": float(loss), **logs,
+                                **(_nan_probe(head, batch, out, hurdle, teacher) if skipped <= 3 else {})}))
+            continue
         opt.step()
         sched.step()
         if (step % EVAL_EVERY == 0 if EVAL_EVERY else step in EVAL_AT) or step == steps:
             sc = selection_score(head, seldev, device, hurdle, calib)
-            hist.append({"step": step, "loss": float(loss), **logs, "seldev_brier": sc[0], "seldev_f1": sc[1],
+            hist.append({"step": step, "loss": float(loss), **logs, "nonfinite_skipped": skipped, "seldev_brier": sc[0], "seldev_f1": sc[1],
                          **({"seldev_mrr10": sc[2]} if ranker else {})})
             log(json.dumps(hist[-1]))
             if key(sc) < key(best["key"]):
                 best = {"key": sc, "state": copy.deepcopy(head.state_dict()), "step": step}
     head.load_state_dict(best["state"])
     return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist,
+            "nonfinite_steps": skipped,
             **({"seldev_mrr10": best["key"][2]} if ranker else {})}
 
 
@@ -193,6 +240,7 @@ def new_head(train: Cache, variant: str, seed: int, init: dict) -> QHead:
 
 def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict, device, meta: dict) -> None:
     out = qdir(cfg, tag) / model_tag
+    meta = meta | {"trainer": TRAINER}
     for split, cache in caches.items():
         if split == "qtrain":
             continue
@@ -212,8 +260,11 @@ def _finished(cfg: Config, tag: str, mt: str, caches: dict) -> dict | None:
     d = qdir(cfg, tag) / mt
     need = [d / "meta.json", d / "head.pt"] + [d / f"{s}.npz" for s in caches if s != "qtrain"]
     if all(f.exists() for f in need):
-        print(f"[{tag} {mt}] already done, skipping (resume)", flush=True)
-        return json.loads((d / "meta.json").read_text())
+        meta = json.loads((d / "meta.json").read_text())
+        if meta.get("trainer") == TRAINER:
+            print(f"[{tag} {mt}] already done, skipping (resume)", flush=True)
+            return meta
+        print(f"[{tag} {mt}] written by trainer v{meta.get('trainer', 1)}, retraining with v{TRAINER}", flush=True)
     return None
 
 
@@ -230,7 +281,7 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
 
 
 # ---------------------------------------------------------------- stages
-def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "attn_hurdle_b2",
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2",
                                                          "attn_hurdle_score", "attn_rank")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
@@ -258,8 +309,8 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
             head = new_head(tr, v, seed, init).to(device)
             head.load_state_dict(state)
             mt = f"labels-{v}-s{seed}"
-            meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": v != "attn_indep", "seed": seed, "lr": lr,
-                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "seldev_mrr10") if k in res}}
+            meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": v not in INDEP, "seed": seed, "lr": lr,
+                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "seldev_mrr10", "nonfinite_steps") if k in res}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             write_json(qdir(cfg, tag) / mt / "history.json", res["history"])
             summary[mt] = meta
@@ -271,7 +322,10 @@ def _load_head(cfg, tag, mt, train, device) -> tuple[QHead, dict]:
     ck = torch.load(qdir(cfg, tag) / mt / "head.pt", map_location="cpu")
     h = QHead(ck["in_dim"], ck["variant"])
     h.load_state_dict(ck["state_dict"])
-    return h.to(device), json.loads((qdir(cfg, tag) / mt / "meta.json").read_text())
+    meta = json.loads((qdir(cfg, tag) / mt / "meta.json").read_text())
+    if meta.get("trainer") != TRAINER:
+        raise RuntimeError(f"{tag}/{mt} was trained by trainer v{meta.get('trainer', 1)}; rerun the heads stage first")
+    return h.to(device), meta
 
 
 def _gate(new: list[dict], base: list[dict], tol_brier: float = 0.0005, tol_f1: float = 0.002) -> dict:
@@ -307,7 +361,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             mt = f"{mode}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
                     "stage": mode, "start": f"labels-attn_hurdle-s{seed}", "teachers": report["teachers"],
-                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
     gate = _gate(metas["distill"], metas["cont"]) if metas["distill"] else {"pass": False, "reason": "no eligible teacher"}
@@ -332,7 +386,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             mt = f"{mode}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
                     "stage": mode, "start": mt0, "sigma": SIGMA, "samples": K_SAMPLES, "kl": KL_W,
-                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step")}}
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
     report["rlcd_gate"] = _gate(metas["rlcd"], metas["rcont"])

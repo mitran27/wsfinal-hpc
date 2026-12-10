@@ -6,6 +6,8 @@
 #   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations -> out/q2-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh apply <backbone>           every trained head on transfer / dense / hybrid pools, depth 20/50,
 #            shuffles, head cost -> out/q3-<backbone>   (needs qcache.sh <backbone> extra)
+#   bash jobs/qstage.sh retrain <backbone|all> [qtrain58]  heads again with trainer v2 (the v1 heads went NaN within ~100
+#            steps and kept their init): 7 arms incl. attn_rank, ffn_indep; report built on Torch -> out/q6-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh rank <backbone> [qtrain58]  the candidate-aware ranker arm (attn_rank) on a backbone whose other
 #            heads exist (they are skipped, resume) + its report -> out/q5-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results
@@ -30,6 +32,10 @@ case $1 in
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
            [ -s $W/work/features/$f/$TR/scores.npy ] || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
            submit q1-$b$SUF 10:00:00 heads $f; done ;;
+  retrain) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do
+           f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
+           [ -s $W/work/features/$f/$TR/scores.npy ] || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
+           submit q6-$b$SUF 10:00:00 heads $f; done ;;
   teach) SPL=${2:-"qtrain calib seldev"}; H=4:00:00; [[ "$SPL" == *qtrain58* ]] && H=16:00:00; [ "$SPL" = extra ] && H=5:00:00
          for t in laya laya-typed; do submit qt-$t$([ "$SPL" = "qtrain calib seldev" ] || echo "-${SPL// /-}") $H teach "$t $SPL"; done ;;
   ext)   f=$(feat $2) || { echo "usage: qstage.sh ext <backbone> [qtrain58]"; exit 1; }

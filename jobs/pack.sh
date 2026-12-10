@@ -10,7 +10,7 @@ cd $W/out || exit 1
   sshare -n --format=GrpTRESRaw%160 --account=cs_gy_6643-2026fa | grep -o 'gres/gpu=[0-9]*' | awk -F= '{printf "account GPU used %.1f h of 500\n", $2/60}'
 } > status.txt 2>/dev/null
 rm -f ~/qresults.zip
-{ echo status.txt; find q*/ -type f -size -20M \( -name job.json -o -name train.log -o -name 'report_*.txt' -o -name labels_summary.json \
+{ echo status.txt; find q*/ -type f -size -20M \( -name job.json -o -name train.log -o -name 'report_*.txt' -o -name labels_summary.json -o -name history.json -o -name meta.json \
     -o -name extensions.json -o -name apply.json -o -name pick.json -o -name screen.json -o -name init.json -o -path '*/meta/*.json' \
     -o -path '*/report/*' \); } | zip -0 -q ~/qresults.zip -@
 ls -lh ~/qresults.zip
