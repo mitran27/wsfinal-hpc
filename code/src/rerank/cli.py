@@ -251,11 +251,6 @@ def cmd_qteach(cfg, args):
         print(score_split(cfg, t, s, args.batch_size, args.limit))
 
 
-def cmd_qrrteach(cfg, args):
-    from rerank.q.teachers import build_reranker_teachers
-    _print(build_reranker_teachers(cfg))
-
-
 def cmd_qscreen(cfg, args):
     from rerank.q.teachers import screen
     _print(screen(cfg))
@@ -449,8 +444,6 @@ def main(argv=None) -> None:
     s.add_argument("--batch-size", type=int, default=64); s.add_argument("--limit", type=int)
     s.set_defaults(fn=cmd_qteach)
     s = sub.add_parser("qscreen", help="teacher eligibility on calib/seldev"); s.set_defaults(fn=cmd_qscreen)
-    s = sub.add_parser("qrrteach", help="every cached frozen reranker as a soft-label teacher (CPU, from cached scores)")
-    s.set_defaults(fn=cmd_qrrteach)
     s = sub.add_parser("qext", help="LayaRanker-Q stages 2-3: distillation, RLCD and matched continuations")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
     s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import os
 import time
 from pathlib import Path
 
@@ -166,49 +165,9 @@ def _logit(p):
     return np.log(p / (1 - p))
 
 
-RR = "rr-"                                                           # reranker teachers: rr-<feature tag>
-
-
-def build_reranker_teachers(cfg: Config, splits=("qtrain", "qtrain58", "calib", "seldev")) -> dict:
-    """Every cached frozen reranker as a teacher (RocketQA-style dense labels: most unjudged top passages of MS MARCO
-    are relevant, Qu et al. 2021). p_rel = sigmoid of the score standardised on calib; screen() Platt-fits it on calib
-    labels. No GPU: reads work/features/<tag>/<split>/{scores.npy,pairs.tsv}. Skips files already written."""
-    from rerank.data import io
-    done = {}
-    for fdir in sorted((cfg.work / "features").glob("*")):
-        cal = fdir / "calib" / "scores.npy"
-        if not cal.exists() or not (fdir / "seldev" / "scores.npy").exists():
-            continue
-        rc = np.load(cal).astype(np.float64)
-        mu, sd = float(rc.mean()), float(rc.std()) or 1.0
-        out = cfg.work / "teachers" / f"{RR}{fdir.name}"
-        for split in splits:
-            sp = fdir / split
-            if not (sp / "scores.npy").exists() or (out / f"{split}.npz").exists():
-                continue
-            r = np.load(sp / "scores.npy").astype(np.float64)
-            qid, pid, grade = [], [], []
-            for q, cands in io.read_candidates(sp / "pairs.tsv").items():
-                for c in cands:
-                    qid.append(q); pid.append(c.pid); grade.append(c.grade)
-            if len(pid) != len(r):
-                raise ValueError(f"{sp}: {len(pid)} pairs vs {len(r)} scores")
-            out.mkdir(parents=True, exist_ok=True)
-            tmp = out / f".{split}.{os.getpid()}.tmp.npz"                  # atomic: concurrent ext jobs
-            np.savez_compressed(tmp, p_rel=(1 / (1 + np.exp(-(r - mu) / sd))).astype(np.float32),
-                                grades=np.full((len(r), 4), np.nan, np.float32), grade=np.asarray(grade),
-                                pid=np.asarray(pid), qid=np.asarray(qid))
-            os.replace(tmp, out / f"{split}.npz")
-            done.setdefault(out.name, []).append(split)
-    return done
-
-
-def screen(cfg: Config, names=None) -> dict:
-    """Calibrate each teacher on calib, test it on seldev, decide eligibility. Writes teachers/screen.json.
-    names: the Laya teachers plus every reranker teacher found in work/teachers (build_reranker_teachers)."""
+def screen(cfg: Config, names=tuple(TEACHERS)) -> dict:
+    """Calibrate each teacher on calib, test it on seldev, decide eligibility. Writes teachers/screen.json."""
     from rerank.train.calibrate import PlattCalibrator
-    if names is None:
-        names = tuple(TEACHERS) + tuple(sorted(d.name for d in (cfg.work / "teachers").glob(f"{RR}*") if d.is_dir()))
     out = {}
     for n in names:
         d = cfg.work / "teachers" / n
@@ -227,7 +186,7 @@ def screen(cfg: Config, names=None) -> dict:
         from rerank.q.report import auroc
         res = {"platt_a": cal.a, "platt_b": cal.b, "brier": float(np.mean((ps - ys) ** 2)),
                "brier_const": float(np.mean((rate - ys) ** 2)), "auc": auroc(s["p_rel"], ys),
-               "auc_grade": auroc(s["grades"] @ np.arange(4), ys) if np.isfinite(s["grades"]).all() else None}
+               "auc_grade": auroc(s["grades"] @ np.arange(4), ys)}
         res["eligible"] = bool(res["brier"] < res["brier_const"] and res["auc"] >= 0.6)
         out[n] = res
     from rerank.q.store import write_json
@@ -235,22 +194,20 @@ def screen(cfg: Config, names=None) -> dict:
     return out
 
 
-def targets(cfg: Config, split: str = "qtrain", family: str = "laya", exclude: tuple = ()) -> dict | None:
-    """Averaged calibrated P(rel) and grade distribution of the eligible teachers, per row of the split's cache.
-    family "laya": the proposal's Laya teachers; "rr": the reranker teachers (exclude the student's own reranker)."""
+def targets(cfg: Config, split: str = "qtrain") -> dict | None:
+    """Averaged calibrated P(rel) and grade distribution of the eligible teachers, per row of the split's cache."""
     path = cfg.work / "teachers" / "screen.json"
     if not path.exists():
         return None
     scr = json.loads(path.read_text())
-    names = [n for n, r in scr.items() if r.get("eligible") and n.startswith(RR) == (family == "rr")
-             and n not in exclude and (cfg.work / "teachers" / n / f"{split}.npz").exists()]
+    names = [n for n, r in scr.items() if r.get("eligible") and (cfg.work / "teachers" / n / f"{split}.npz").exists()]
     if not names:
         return None
     ps, gs, used, pid0 = [], [], [], None
     for n in names:
         d = np.load(cfg.work / "teachers" / n / f"{split}.npz")
         if pid0 is None:
-            pid0 = d["pid"]
+            pid0, qid0 = d["pid"], d["qid"]
         elif not np.array_equal(d["pid"], pid0):
             print(f"teacher {n}: its {split} rows differ from {used[0]}'s, left out")
             continue
@@ -258,10 +215,5 @@ def targets(cfg: Config, split: str = "qtrain", family: str = "laya", exclude: t
         a, b = scr[n]["platt_a"], scr[n]["platt_b"]
         ps.append(1 / (1 + np.exp(-(a * _logit(d["p_rel"]) + b))))
         gs.append(d["grades"])
-    with np.errstate(all="ignore"):
-        import warnings
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)                 # reranker teachers carry no grades
-            t_grade = np.nanmean(gs, 0).astype(np.float32)
-    return {"t_rel": np.mean(ps, 0).astype(np.float32), "t_grade": t_grade,
-            "teachers": used, "pid": pid0, "qid": np.load(cfg.work / "teachers" / used[0] / f"{split}.npz")["qid"]}
+    return {"t_rel": np.mean(ps, 0).astype(np.float32), "t_grade": np.mean(gs, 0).astype(np.float32),
+            "teachers": used, "pid": pid0, "qid": qid0}

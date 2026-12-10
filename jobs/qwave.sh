@@ -4,11 +4,13 @@
 #   bash jobs/qwave.sh
 # Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
 #   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN; 10 arms)  ->  ext <b> [+ qtrain58]
-#                         (ext also trains attn_indep_dec on the other rerankers' soft labels vs a matched continuation)
+#                         (ext: the Laya teachers teach calibration to attn_hurdle and to the decision head attn_indep_dec,
+#                          each against a matched continuation; the rerankers stay the backbones)
 #                         qcache <b> extra  ->  apply <b> (after ext)
 #   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (10 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   every report job also writes usable model folders (out/<job>/bundles; download: bash jobs/pack.sh bundles)
 #   budget: ~60 A100 h in all (retrain ~3 h and ext ~2 h per backbone sample; caching bgem3/gtemb ~3 h; teach ~5 h)
+#   Laya teacher scores on qtrain/calib/seldev (and qtrain58) already exist from the qt-laya* jobs
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
 source "$(dirname "$0")/env.sh"
 cd $R

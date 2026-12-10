@@ -13,8 +13,9 @@ A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style
 A3 candidate awareness for the independent arm, attn_indep vs ffn_indep on the T1 metric (added after the hurdle arms
 failed to improve on their initialisation; reported as exploratory); A4 decision loss, attn_indep_dec vs attn_indep on the
 T2 metric (Choppy-style expected-F1 training, Bahri et al. 2020); A5 attn_rank_rcr vs attn_rank on the T1 metric
-(regression-compatible listwise loss, Bai et al. 2023; their ranking is compared in the ranker tables); A6 dense labels,
-distill_dec vs cont_dec on the T2 metric (reranker-ensemble teacher, RocketQA-style; Qu et al. 2021); A7 head scaling,
+(regression-compatible listwise loss, Bai et al. 2023; their ranking is compared in the ranker tables); A6 calibration teaching
+of the decision head, distill_dec vs cont_dec on the T2 metric (Laya teachers, the same targets as the attn_hurdle
+distillation, vs a matched continuation); A7 head scaling,
 attn_indep_dec_xl vs attn_indep_dec on the T2 metric; A8 / A9 deep ensemble (every labels seed, logits averaged;
 Lakshminarayanan et al. 2017, Ovadia et al. 2019) vs the seed-averaged single attn_indep_dec head on the T1 / T2 metrics.
 Ensemble rows "ens<n>-<arm>" appear in every table.
@@ -417,7 +418,7 @@ def build(cfg, tag: str) -> dict:
                                           "A3_brier_attn_vs_ffn_indep": ("attn_indep", "ffn_indep", "ord", "brier_judged", -1),
                                           "A4_f1_decision_loss": ("attn_indep_dec", "attn_indep", "sub", "f1_ef1", 1),
                                           "A5_brier_rcr_vs_rank": ("attn_rank_rcr", "attn_rank", "ord", "brier_judged", -1),
-                                          "A6_f1_rr_teacher": ("distill_dec/attn_indep_dec", "cont_dec/attn_indep_dec", "sub", "f1_ef1", 1),
+                                          "A6_f1_laya_teacher_dec": ("distill_dec/attn_indep_dec", "cont_dec/attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A7_f1_bigger_head": ("attn_indep_dec_xl", "attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A8_brier_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "ord", "brier_judged", -1),
                                           "A9_f1_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1)}.items():
@@ -556,7 +557,7 @@ def tables_md(res: dict, ms: dict) -> str:
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "
                  f"[{_f(t['ci_low'],5)}, {_f(t['ci_high'],5)}] | {_f(t['p'],4)} | {_f(t.get('p_holm'),4) if 'p_holm' in t else 'secondary'} | {t['n']} |")
-    L += ["", "## Training extensions (seed-averaged; attention hurdle: Laya teachers, RLCD; attn_indep_dec: reranker-ensemble teacher vs matched continuation)", "",
+    L += ["", "## Training extensions (seed-averaged; Laya teachers for attn_hurdle and for the decision head attn_indep_dec, each vs a matched continuation; RLCD)", "",
           "| Stage | seldev Brier (selection) | seldev F1 | DL19 Brier | DL20 Brier | DL19 sub F1 | DL20 sub F1 |",
           "|---|---|---|---|---|---|---|"]
     for st, r in res["extensions"].items():

@@ -339,7 +339,8 @@ def _gate(new: list[dict], base: list[dict], tol_brier: float = 0.0005, tol_f1: 
 
 
 def stage_extensions(cfg: Config, tag: str, device) -> dict:
-    """Distillation vs continuation, then RLCD vs continuation, all from labels-attn_hurdle per seed."""
+    """Distillation vs continuation, then RLCD vs continuation, all from labels-attn_hurdle per seed; then the same
+    Laya-teacher distillation vs continuation for the decision head (labels-attn_indep_dec)."""
     from rerank.q import teachers as T
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
@@ -393,33 +394,27 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
     report["rlcd_gate"] = _gate(metas["rlcd"], metas["rcont"])
-    _dec_distillation(cfg, tag, device, caches, report)
+    _dec_distillation(cfg, tag, device, caches, report, extra)
     write_json(qdir(cfg, tag) / "extensions.json", report)
     return report
 
 
-def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict) -> None:
-    """Dense soft labels for the decision head: continue each labels-attn_indep_dec seed with the reranker-teacher
-    ensemble (every other cached reranker, Platt-calibrated on calib; RocketQA, Qu et al. 2021: most unjudged top
-    passages of MS MARCO are relevant) vs the same steps without a teacher (cont_dec, the matched control)."""
-    from rerank.q import teachers as T
+def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict, extra: dict | None) -> None:
+    """Calibration teaching for the decision head: continue each labels-attn_indep_dec seed with the eligible Laya
+    teachers' calibrated P(relevant) and grade distribution (System One decision models asked in their native typed
+    format; the same targets as the attn_hurdle distillation) vs the same steps without a teacher (cont_dec, the
+    matched control). The rerankers stay the backbones; Laya only teaches calibration."""
+    if extra is None:
+        report["dec_distill_gate"] = {"pass": False, "reason": "no eligible teacher"}
+        return
     tr = caches["qtrain"]
-    rr = T.targets(cfg, TRAIN, family="rr", exclude=(f"{T.RR}{tag}",))
-    report["rr_teachers"] = rr["teachers"] if rr else []
-    if rr is None:
-        report["dec_distill_gate"] = {"pass": False, "reason": "no eligible reranker teacher"}
-        return
-    if list(rr["pid"]) != list(tr.pids):                    # a data condition, reported rather than failing the job
-        report["dec_distill_gate"] = {"pass": False, "reason": "reranker-teacher rows do not line up with the qtrain cache"}
-        return
-    extra = {"t_rel": rr["t_rel"], "t_grade": rr["t_grade"]}
     metas = {"distill_dec": [], "cont_dec": []}
     for seed in SEEDS:
         mt0 = f"labels-attn_indep_dec-s{seed}"
         if not (qdir(cfg, tag) / mt0 / "head.pt").exists():
             continue
         for mode in ("distill_dec", "cont_dec"):
-            want = report["rr_teachers"] if mode == "distill_dec" else []
+            want = report["teachers"] if mode == "distill_dec" else []
             done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
             if done is not None and done.get("teachers", []) == want:
                 metas[mode].append(done)

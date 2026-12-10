@@ -154,8 +154,9 @@ def selective_answer(top_p: np.ndarray, top_rel: np.ndarray, targets=SELECTIVE, 
 
 # ---------------------------------------------------------------- bundle
 def _pick(root: Path, model: str) -> list[str]:
-    """An exact model folder; a variant name -> its best seed by the key model selection used; '<variant>:ens' -> all
-    of its seeds (deep ensemble)."""
+    """An exact model folder; a variant (labels-<variant>-s*) or an extension stage (<stage>-s*, e.g. distill_dec: the
+    decision head taught calibration by Laya) -> its best seed by the key model selection used; '<name>:ens' -> all of
+    its seeds (deep ensemble)."""
     from rerank.q.head import DECISION, RANKERS
     from rerank.q.train import TRAINER
 
@@ -165,18 +166,19 @@ def _pick(root: Path, model: str) -> list[str]:
         if not current(root / model):
             raise RuntimeError(f"{root / model} was written by an older trainer; retrain it")
         return [model]
+    def seeds(name: str) -> list[Path]:
+        return [m for m in sorted(root.glob(f"labels-{name}-s*")) or sorted(root.glob(f"{name}-s*")) if current(m)]
     if model.endswith(":ens"):
-        names = sorted(m.name for m in root.glob(f"labels-{model[:-4]}-s*") if current(m))
+        names = [m.name for m in seeds(model[:-4])]
         if len(names) < 2:
             raise FileNotFoundError(f"{root}: fewer than two current seeds of {model[:-4]}")
         return names
     cands = []
-    for m in sorted(root.glob(f"labels-{model}-s*")):
-        if not current(m):
-            continue
+    for m in seeds(model):
         meta = json.loads((m / "meta.json").read_text())
-        key = ((-meta.get("seldev_mrr10", 0), meta["seldev_brier"]) if model in RANKERS else
-               (-meta["seldev_f1"], meta["seldev_brier"]) if model in DECISION else (meta["seldev_brier"], -meta["seldev_f1"]))
+        v = meta["variant"]
+        key = ((-meta.get("seldev_mrr10", 0), meta["seldev_brier"]) if v in RANKERS else
+               (-meta["seldev_f1"], meta["seldev_brier"]) if v in DECISION else (meta["seldev_brier"], -meta["seldev_f1"]))
         cands.append((key, m.name))
     if not cands:
         raise FileNotFoundError(f"{root}: no model folder or variant named {model!r}")
@@ -283,7 +285,7 @@ class LayaRankerQ:
         self.hurdle = bool(self.info["head"]["hurdle"])
         self.ranker = self.head.rank_out is not None
         h = self.info["head"]
-        self.graded = h.get("stage") == "distill" or str(h.get("start", "")).startswith("distill")
+        self.graded = h.get("stage") in ("distill", "distill_dec") or str(h.get("start", "")).startswith("distill")
         self.bb = BackboneConfig(**self.info["backbone"])
         self._encoder = encoder
 
