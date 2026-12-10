@@ -2,7 +2,7 @@
 # LayaRanker-Q wave 3 (transfer, candidate-pool robustness, two more backbones): submits every job with Slurm
 # dependencies, so one paste runs the whole chain. Safe to re-run: finished jobs are skipped, queued ones reused.
 #   bash jobs/qwave.sh
-# Needs: the wsfinal-results clone (it carries the transfer bundle) and bash jobs/q_prep.sh run once (new models).
+# Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
 #   existing backbones (heads trained):  qcache <b> extra   ext <b> [+ qtrain58]   rank <b> [+ qtrain58]  ->  apply <b>
 #   new backbones bgem3, gtemb:          qcache <b>  ->  heads <b> (all 6 arms incl. attn_rank)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
@@ -11,14 +11,12 @@ cd $R
 jid() { squeue -h -u $USER -n "$1" -o %i | head -1; }                     # queued/running job of that name, or empty
 dep() { local d=""; for i in "$@"; do [ -n "$i" ] && d="${d:+$d:}$i"; done; echo "$d"; }
 go() { local tag=$1; shift; "$@" 2>&1 | sed "s/^/  /" >&2; jid $tag; }     # submit (messages to stderr), print its id
-RESC=/scratch/$USER/wsfinal-results                      # transfer bundle comes from the private results repo
-[ -d $RESC/.git ] && git -C $RESC pull -q
-if [ ! -s $W/work/external/scifact/passages.tsv ] && [ -d $RESC/inputs/xbundle ]; then
+if [ ! -s $W/work/external/scifact/passages.tsv ]; then          # transfer bundle ships in this repo (inputs/xbundle)
   mkdir -p $W/work/external $W/work/candidates
-  cp -r $RESC/inputs/xbundle/external/. $W/work/external/ && cp $RESC/inputs/xbundle/candidates/*.tsv $W/work/candidates/ \
+  cp -r $R/inputs/xbundle/external/. $W/work/external/ && cp $R/inputs/xbundle/candidates/*.tsv $W/work/candidates/ \
     && echo "transfer bundle installed: $(ls $W/work/external | wc -l) collections"
 fi
-[ -s $W/work/external/scifact/passages.tsv ] || { echo "STOP: transfer bundle missing (clone wsfinal-results first)"; exit 1; }
+[ -s $W/work/external/scifact/passages.tsv ] || { echo "STOP: transfer bundle missing (git pull?)"; exit 1; }
 
 for b in ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b; do
   echo "== $b"

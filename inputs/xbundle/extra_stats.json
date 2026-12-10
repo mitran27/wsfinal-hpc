@@ -1,0 +1,158 @@
+{
+  "dev-dense": {
+    "queries": 1000,
+    "pairs": 99927
+  },
+  "dl19-dense": {
+    "queries": 43,
+    "pairs": 4300
+  },
+  "dl20-dense": {
+    "queries": 54,
+    "pairs": 5400
+  },
+  "dev-hybrid": {
+    "queries": 1000,
+    "pairs": 99927
+  },
+  "dl19-hybrid": {
+    "queries": 43,
+    "pairs": 4300
+  },
+  "dl20-hybrid": {
+    "queries": 54,
+    "pairs": 5400
+  },
+  "x-scifact": {
+    "queries": 300,
+    "pairs": 30000,
+    "with_relevant": 268,
+    "redacted_secrets": 0
+  },
+  "x-nfcorpus": {
+    "queries": 323,
+    "pairs": 21736,
+    "with_relevant": 249,
+    "redacted_secrets": 0
+  },
+  "x-trec-covid": {
+    "queries": 50,
+    "pairs": 5000,
+    "with_relevant": 50,
+    "redacted_secrets": 0
+  },
+  "x-webis-touche2020": {
+    "queries": 49,
+    "pairs": 4900,
+    "with_relevant": 49,
+    "redacted_secrets": 0
+  },
+  "x-dbpedia-entity": {
+    "queries": 400,
+    "pairs": 39903,
+    "with_relevant": 360,
+    "redacted_secrets": 0
+  },
+  "x-freshstack-angular": {
+    "queries": 129,
+    "pairs": 12900,
+    "with_relevant": 117,
+    "redacted_secrets": 0
+  },
+  "x-freshstack-godot": {
+    "queries": 99,
+    "pairs": 9900,
+    "with_relevant": 63,
+    "redacted_secrets": 0
+  },
+  "x-freshstack-langchain": {
+    "queries": 203,
+    "pairs": 20300,
+    "with_relevant": 164,
+    "redacted_secrets": 11
+  },
+  "x-freshstack-laravel": {
+    "queries": 184,
+    "pairs": 18400,
+    "with_relevant": 162,
+    "redacted_secrets": 1
+  },
+  "x-freshstack-yolo": {
+    "queries": 57,
+    "pairs": 5700,
+    "with_relevant": 49,
+    "redacted_secrets": 8
+  },
+  "x-bright-biology": {
+    "queries": 103,
+    "pairs": 10300,
+    "with_relevant": 53,
+    "redacted_secrets": 0
+  },
+  "x-bright-earth_science": {
+    "queries": 116,
+    "pairs": 11600,
+    "with_relevant": 81,
+    "redacted_secrets": 0
+  },
+  "x-bright-economics": {
+    "queries": 103,
+    "pairs": 10300,
+    "with_relevant": 55,
+    "redacted_secrets": 2
+  },
+  "x-bright-psychology": {
+    "queries": 101,
+    "pairs": 10100,
+    "with_relevant": 38,
+    "redacted_secrets": 0
+  },
+  "x-bright-robotics": {
+    "queries": 101,
+    "pairs": 10100,
+    "with_relevant": 56,
+    "redacted_secrets": 0
+  },
+  "x-bright-stackoverflow": {
+    "queries": 117,
+    "pairs": 11700,
+    "with_relevant": 64,
+    "redacted_secrets": 2
+  },
+  "x-bright-sustainable_living": {
+    "queries": 108,
+    "pairs": 10800,
+    "with_relevant": 56,
+    "redacted_secrets": 0
+  },
+  "x-bright-leetcode": {
+    "queries": 142,
+    "pairs": 14200,
+    "with_relevant": 97,
+    "redacted_secrets": 0
+  },
+  "x-bright-pony": {
+    "queries": 112,
+    "pairs": 11200,
+    "with_relevant": 111,
+    "redacted_secrets": 0
+  },
+  "x-bright-aops": {
+    "queries": 111,
+    "pairs": 11100,
+    "with_relevant": 54,
+    "redacted_secrets": 0
+  },
+  "x-bright-theoremqa_questions": {
+    "queries": 194,
+    "pairs": 19400,
+    "with_relevant": 64,
+    "redacted_secrets": 0
+  },
+  "x-bright-theoremqa_theorems": {
+    "queries": 76,
+    "pairs": 7600,
+    "with_relevant": 16,
+    "redacted_secrets": 0
+  }
+}

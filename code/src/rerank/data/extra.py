@@ -66,6 +66,19 @@ def expand(names: list[str]) -> list[str]:
 
 
 # ------------------------------------------------------------------ building (on the Mac, CPU)
+import re
+
+SECRET = re.compile(r"(?<![A-Za-z0-9_\-])(sk-(?:proj-|ant-)?[A-Za-z0-9_\-]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+                    r"|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{35}|hf_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9\-]{10,}"
+                    r"|glpat-[A-Za-z0-9_\-]{20}|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----)")
+
+
+def _redact(text: str) -> tuple[str, int]:
+    """Credential-shaped strings found in public corpora (FreshStack code snippets) are replaced before the bundle
+    is published; this touches a handful of passages and is recorded in extra_stats.json."""
+    return SECRET.subn("[REDACTED]", text)
+
+
 def _safe(x: str) -> str:
     """Ids go into whitespace-separated files: percent-encode '%' and whitespace (same mapping everywhere)."""
     x = x.replace("%", "%25")
@@ -130,9 +143,12 @@ def build_external(cfg: Config, names=EXTERNAL) -> dict:
                                for i, (p, s) in enumerate(rows)]
             wanted |= {p for p, _ in rows}
         io.write_candidates(cands, cfg.candidates_dir / f"x-{name}.tsv")
+        redacted = 0
         with open(out / "queries.tsv", "w", encoding="utf-8") as f:
             for q in cands:
-                f.write(f"{q}\t{col.queries[q]}\n")
+                text, k = _redact(col.queries[q])
+                redacted += k
+                f.write(f"{q}\t{text}\n")
         with open(out / "qrels.tsv", "w", encoding="utf-8") as f:
             for q in cands:
                 for p, g in col.qrels[q].items():
@@ -143,12 +159,15 @@ def build_external(cfg: Config, names=EXTERNAL) -> dict:
                 tab = line.find("\t")
                 if line[:tab] in wanted:                          # first copy of a duplicated id wins
                     wanted.discard(line[:tab])
-                    dst.write(_safe(line[:tab]) + line[tab:])
+                    text, k = _redact(line[tab:])
+                    redacted += k
+                    dst.write(_safe(line[:tab]) + text)
                     n += 1
         if wanted:
             raise ValueError(f"{name}: {len(wanted)} pooled passages missing from {col.corpus_tsv}")
         stats[f"x-{name}"] = {"queries": len(cands), "pairs": sum(map(len, cands.values())),
-                              "with_relevant": sum(any(c.grade >= 1 for c in v) for v in cands.values())}
+                              "with_relevant": sum(any(c.grade >= 1 for c in v) for v in cands.values()),
+                              "redacted_secrets": redacted}
     return stats
 
 
