@@ -23,3 +23,4 @@ for repo, rev in [('convaiinnovations/laya', 'ed6524f5ce8961e6b8dbd25004fa9b8ac8
     print(repo, 'ready:', snapshot_download(repo, revision=rev, allow_patterns=TEACH))
 print('rl_common.py ready:', hf_hub_download('convaiinnovations/laya', 'rl_common.py', revision='ed6524f5ce8961e6b8dbd25004fa9b8ac8e80ec5'))
 "
+py -m pip install -q matplotlib==3.11.2 && echo "matplotlib ready (reports are built on Torch)"

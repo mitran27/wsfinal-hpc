@@ -29,4 +29,6 @@ for b in bgem3 gtemb; do
   AFTER=$(dep $X $E) go q3-$b bash jobs/qstage.sh apply $b > /dev/null
 done
 echo "== teachers on the transfer pools"; bash jobs/qstage.sh teach extra
+for t in $(squeue -h -u $USER -t PENDING -o %j | grep -E '^q[0-9t]-'); do bash jobs/publish.sh $t SUBMITTED "" nopush; done
+bash jobs/publish.sh --push
 echo; squeue -u $USER -o '%.10i %.24j %.8T %.10M %.10l %R' | grep -E "JOBID| q[0-9t]-"

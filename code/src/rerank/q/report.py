@@ -343,7 +343,10 @@ def build(cfg, tag: str) -> dict:
     res["extensions"] = _extensions(res, ms)
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
     (out_dir / "tables.md").write_text(tables_md(res, ms))
-    figures(res, per_query, ms, out_dir / "figs")
+    try:
+        figures(res, per_query, ms, out_dir / "figs")
+    except ImportError as e:                                  # tables and results.json are already written
+        print(f"figures skipped: {e}")
     return res
 
 

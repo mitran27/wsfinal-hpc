@@ -6,9 +6,18 @@ O=$W/out/$TAG; mkdir -p $O; LOG=$O/train.log; start=$(date +%s)
 export RERANK_Q_TRAIN=${RERANK_Q_TRAIN:-qtrain}
 D=$QARG; [ "$RERANK_Q_TRAIN" = qtrain ] || D="$QARG+$RERANK_Q_TRAIN"      # work/q/<backbone>[+qtrain58]
 echo "TAG=$TAG stage=$QSTAGE arg=$QARG train=$RERANK_Q_TRAIN start $(date)" | tee $LOG
+trap 'exit 143' TERM                                   # timeout/cancel: still publish the final state
+trap 'S=; [ -f $O/job.json ] || S=FAILED; QUICK=1 bash $R/jobs/publish.sh $TAG $S > /dev/null 2>&1' EXIT
+QUICK=1 bash $R/jobs/publish.sh $TAG STARTED > /dev/null 2>&1
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
 cp $R/code/configs/pilot.toml $W/configs/pilot.toml
 run() { rerank "$@" 2>&1 | grep -v -i warn | tee -a $LOG; return ${PIPESTATUS[0]}; }
+report_all() {   # build the LayaRanker-Q report on Torch for each training sample of this backbone (CPU; never fails the job)
+  for d in "$QARG" "$QARG+qtrain58"; do
+    [ -f "$W/work/q/$d/labels_summary.json" ] || continue
+    rerank q-report --backbone "$d" > "$O/report_$d.txt" 2>&1 && echo "report $d built" | tee -a $LOG || echo "report $d FAILED (see report_$d.txt)" | tee -a $LOG
+    [ -d "$W/work/q/$d/report" ] && { mkdir -p "$O/report/$d"; cp -r "$W/work/q/$d/report/." "$O/report/$d/"; }
+  done; }
 RC=0
 case $QSTAGE in
   heads) run qheads --backbone $QARG || RC=1
@@ -25,7 +34,9 @@ case $QSTAGE in
          cp -r "$W/work/q/$D" $O/q/ ;;
   apply) run qapply --backbone $QARG || RC=1
          ( cd $W/work/q && find "$QARG" "$QARG+qtrain58" \( -name 'x-*.npz' -o -name '*-dense.npz' -o -name '*-hybrid.npz' \
-             -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done ) ;;
+             -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done )
+         report_all ;;
+  report) report_all ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
 esac
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)

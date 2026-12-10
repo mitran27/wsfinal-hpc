@@ -27,3 +27,11 @@ Code changes: `bash experiments/A100/push.sh "msg"` (jobs pull the latest code w
 | `lr-core` | Candidate attention + [SET] + ordinal head (LayaRanker stage-1 core) |
 | `lr-core-mbl` | The core on plain ModernBERT-large |
 | seeds 14, 15 | Pointwise vs core, three seeds each |
+
+## Results repo (private): status without pasting
+
+Jobs push their status, log tail, JSON summaries and the report (tables, results.json, figures) to the private repo
+`mitran27/wsfinal-results` (clone at `/scratch/$USER/wsfinal-results`, write access by a deploy key that lives only on
+Torch). `STATUS.md` there lists every job, the Slurm queue and the GPU budget. Head outputs (`.npz`) and feature caches
+stay on scratch. A node without internet keeps its commit locally; `bash jobs/sync_results.sh` on the login node pushes it.
+Reports are rebuilt on Torch with `bash jobs/qstage.sh report <backbone|all>`.

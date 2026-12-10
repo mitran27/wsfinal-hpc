@@ -4,6 +4,9 @@ source "$(dirname "$0")/env.sh"
 export HF_HUB_OFFLINE=1
 O=$W/out/$TAG; mkdir -p $O/runs $O/meta; LOG=$O/train.log; start=$(date +%s)
 echo "TAG=$TAG sets=[$QSETS] splits=[$QSPLITS] start $(date)" | tee $LOG
+trap 'exit 143' TERM                                   # timeout/cancel: still publish the final state
+trap 'S=; [ -f $O/job.json ] || S=FAILED; QUICK=1 bash $R/jobs/publish.sh $TAG $S > /dev/null 2>&1' EXIT
+QUICK=1 bash $R/jobs/publish.sh $TAG STARTED > /dev/null 2>&1
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
 cp $R/code/configs/pilot.toml $W/configs/pilot.toml
 ARGS=""; for s in $QSETS; do ARGS="$ARGS --set $s"; done
