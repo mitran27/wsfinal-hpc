@@ -21,11 +21,17 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
                     qwen4b) echo qwen3-reranker-4b-L512;; qwen8b) echo qwen3-reranker-8b-L512;;
                     bgem3) echo bge-reranker-v2-m3-L512;; gtemb) echo gte-reranker-modernbert-base-L512;; *) return 1;; esac; }
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
+NEED=5574158      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
 submit() {  # tag time stage arg
   squeue -h -u $USER -o '%j' | grep -qx "$1" && { echo "$1: already queued"; return; }
-  [ -f $W/out/$1/job.json ] && grep -q '"rc": 0' $W/out/$1/job.json && { echo "$1: already done (rm -rf $W/out/$1 to redo)"; return; }
+  if [ -f $W/out/$1/job.json ] && grep -q '"rc": 0' $W/out/$1/job.json; then
+    local c; c=$(grep -o '"code": "[0-9a-f]*"' $W/out/$1/job.json | cut -d'"' -f4)
+    if [ "$3" = teach ] || { [ -n "$c" ] && git -C $R merge-base --is-ancestor $NEED $c 2>/dev/null; }; then
+      echo "$1: already done (rm -rf $W/out/$1 to redo)"; return; fi
+    echo "$1: finished on older code (${c:-not recorded}): redoing it; its finished models are reused"
+  fi
   rm -rf $W/out/$1
-  ID=$(sbatch --parsable -J $1 --time=$2 ${AFTER:+--dependency=afterok:$AFTER --kill-on-invalid-dep=yes} --export=ALL,TAG=$1,QSTAGE=$3,QARG="$4",RERANK_Q_TRAIN=$TR $R/jobs/qstage.sbatch) && echo "$1 -> job $ID ($2)"
+  ID=$(sbatch --parsable -J $1 --time=$2 ${AFTER:+--dependency=afterok:$AFTER --kill-on-invalid-dep=yes} --export=ALL,TAG=$1,QSTAGE=$3,QARG="$4",RERANK_Q_TRAIN=$TR,QCODE=$(git -C $R rev-parse --short=7 HEAD) $R/jobs/qstage.sbatch) && echo "$1 -> job $ID ($2)"
 }
 case $1 in
   heads) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do

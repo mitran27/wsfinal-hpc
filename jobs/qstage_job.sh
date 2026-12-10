@@ -49,6 +49,6 @@ case $QSTAGE in
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
 esac
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
-printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d}\n' $TAG $hours "$SLURM_JOB_ID" $RC > $O/job.json
+printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d, "code": "%s"}\n' $TAG $hours "$SLURM_JOB_ID" $RC "${QCODE:-}" > $O/job.json
 echo "end $(date) rc=$RC a100_hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
 exit $RC
