@@ -22,7 +22,7 @@ from torch.nn import functional as F
 
 from rerank.config import Config
 from rerank.q import decide
-from rerank.q.head import INDEP, QHead, hurdle_terms
+from rerank.q.head import DECISION, INDEP, QHead, hurdle_terms
 from rerank.q.losses import SOFT, brier_terms, objective, targets
 from rerank.q.store import Cache, Pool, TrainSampler, write_json
 
@@ -158,7 +158,9 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     ranker = getattr(head, "rank_out", None) is not None
     sc0 = selection_score(head, seldev, device, hurdle, calib)              # the starting point is a candidate too
     br0, f10 = sc0[:2]
-    key = (lambda sc: (-round(sc[2], 6), round(sc[0], 6))) if ranker else (lambda sc: (round(sc[0], 6), -sc[1]))
+    decision = getattr(head, "variant", "") in DECISION
+    key = ((lambda sc: (-round(sc[2], 6), round(sc[0], 6))) if ranker else
+           (lambda sc: (-round(sc[1], 6), round(sc[0], 6))) if decision else (lambda sc: (round(sc[0], 6), -sc[1])))
     best = {"key": sc0, "state": copy.deepcopy(head.state_dict()), "step": 0}
     hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10, **({"seldev_mrr10": sc0[2]} if ranker else {})}]
     log(json.dumps(hist[-1]))
@@ -281,7 +283,7 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
 
 
 # ---------------------------------------------------------------- stages
-def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2",
+def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_rank_rcr", "attn_hurdle_b2",
                                                          "attn_hurdle_score", "attn_rank")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
@@ -302,6 +304,7 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
                 res = run(head, tr, caches["seldev"], device, "labels", lr, seed, STEPS["labels"], calib=caches["calib"],
                           log=lambda s: print(f"[{tag} labels-{v}-s{seed} lr={lr}] {s}", flush=True))
                 key = ((-round(res["seldev_mrr10"], 6), round(res["seldev_brier"], 6)) if "seldev_mrr10" in res
+                       else (-round(res["seldev_f1"], 6), round(res["seldev_brier"], 6)) if v in DECISION
                        else (round(res["seldev_brier"], 6), -res["seldev_f1"]))
                 if best is None or key < best[0]:
                     best = (key, lr, res, copy.deepcopy(head.state_dict()))

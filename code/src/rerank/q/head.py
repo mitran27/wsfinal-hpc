@@ -14,6 +14,10 @@ Variants
 - ffn_hurdle   the same block with attention replaced by a parameter-matched FFN (each passage alone);
                the pool summary is the masked mean of the passage outputs (plus a learned [SET] vector)
 - ffn_indep    attn_indep without candidate attention: the candidate-awareness control for the independent arm
+- attn_rank_rcr  attn_rank whose listwise loss is -log(sum_pos b_i / sum_j b_j) on the same b_i = sigmoid(z_i) the
+               calibration loss uses: regression-compatible ranking (Bai et al., CIKM 2023), so the two losses share a minimiser
+- attn_indep_dec attn_indep plus a decision loss: a softmax over cut positions k = 0..n scored by the model's own expected
+               F1 (temperature DEC_TAU), loss = - E_pi[true F1(k)] (Choppy, Bahri et al. 2020); selected on seldev F1
 - attn_hurdle_score  feature ablation (Choppy-style, Bahri et al. 2020): attn_hurdle that sees only the raw scores r_i
                (the reranker vectors h_i are zeroed), so any gain of attn_hurdle over it comes from h_i
 - attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
@@ -36,10 +40,13 @@ from torch.nn import functional as F
 
 from rerank.models.head import CandidateBlock
 
-VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
-INDEP = ("attn_indep", "ffn_indep")                         # no hurdle: a := u, p_i := b_i
+VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank",
+            "attn_rank_rcr", "attn_indep_dec")
+INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec")       # no hurdle: a := u, p_i := b_i
+RCR = ("attn_rank_rcr",)        # listwise term on the head's own sigmoid probabilities (Bai et al., CIKM 2023)
+DECISION = ("attn_indep_dec",)  # + Choppy-style expected-F1 loss over cut positions (Bahri et al., SIGIR 2020)
 FFN = ("ffn_hurdle", "ffn_indep")                           # no candidate attention (each passage alone)
-RANKERS = ("attn_rank",)                                     # variants that may change the order
+RANKERS = ("attn_rank", "attn_rank_rcr")                    # variants that may change the order
 BLOCKS = {"attn_hurdle_b2": 2}
 
 
@@ -118,7 +125,8 @@ class QHead(nn.Module):
         po = self.pool_out(torch.cat([pool, torch.log(n_valid)], -1))
         alpha = F.softplus(po[:, 0])
         beta = po[:, 1]
-        res = {"alpha": alpha, "beta": beta, "set_logit": po[:, 2], "valid": valid, "r": r}
+        res = {"alpha": alpha, "beta": beta, "set_logit": po[:, 2], "valid": valid, "r": r,
+               "rcr": self.variant in RCR, "dec": self.variant in DECISION}
         if self.rank_out is not None:
             r = r + self.r_std * self.rank_out(out).squeeze(-1)
             res["r_eff"] = r

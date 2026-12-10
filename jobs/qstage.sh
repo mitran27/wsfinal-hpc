@@ -7,7 +7,7 @@
 #   bash jobs/qstage.sh apply <backbone>           every trained head on transfer / dense / hybrid pools, depth 20/50,
 #            shuffles, head cost -> out/q3-<backbone>   (needs qcache.sh <backbone> extra)
 #   bash jobs/qstage.sh retrain <backbone|all> [qtrain58]  heads again with trainer v2 (the v1 heads went NaN within ~100
-#            steps and kept their init): 7 arms incl. attn_rank, ffn_indep; report built on Torch -> out/q6-<backbone>[-qtrain58]
+#            steps and kept their init): 9 arms incl. attn_rank(_rcr), ffn_indep, attn_indep_dec; report on Torch -> out/q6-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh rank <backbone> [qtrain58]  the candidate-aware ranker arm (attn_rank) on a backbone whose other
 #            heads exist (they are skipped, resume) + its report -> out/q5-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results

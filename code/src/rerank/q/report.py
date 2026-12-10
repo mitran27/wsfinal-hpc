@@ -11,7 +11,9 @@ Primary tests (labels-only, 3 seeds, seed-averaged per query, Holm over the two)
 Secondary (reported, outside the Holm family): A1 depth ablation, attn_hurdle_b2 vs attn_hurdle on the T1 metric;
 A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style) on the T1 metric;
 A3 candidate awareness for the independent arm, attn_indep vs ffn_indep on the T1 metric (added after the hurdle arms
-failed to improve on their initialisation; reported as exploratory).
+failed to improve on their initialisation; reported as exploratory); A4 decision loss, attn_indep_dec vs attn_indep on the
+T2 metric (Choppy-style expected-F1 training, Bahri et al. 2020); A5 attn_rank_rcr vs attn_rank on the T1 metric
+(regression-compatible listwise loss, Bai et al. 2023; their ranking is compared in the ranker tables).
 Heads read each pool's top-32 rows by raw score (train.WINDOW, the largest training pool); see train.head_outputs.
 Baselines from the literature (computed here, CPU): raw + Platt and raw + isotonic probabilities; best fixed k
 (chosen on calib) and oracle k for ranked list truncation (Meng et al., SIGIR 2024); reference-free abstention
@@ -31,7 +33,8 @@ from rerank.decision import set_scores
 from rerank.q import decide
 
 B_BOOT, B_PERM = 10000, 10000
-ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank")
+ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_hurdle_b2", "attn_hurdle_score",
+        "attn_rank", "attn_rank_rcr")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
 
 
@@ -272,13 +275,21 @@ def _rank_scores(ex: decide.Export, qrels: dict, sparse: bool) -> dict:
 
 
 def ranking_table(cfg, root: Path, ms: dict) -> dict:
-    """Candidate-aware ranker (attn_rank, seed-averaged per query) vs the frozen reranker's order, on every split."""
-    from rerank.data.splits import split_spec
+    """Each candidate-aware ranker arm (seed-averaged per query) vs the frozen reranker's order: {variant: {split: ...}}."""
     from rerank.q.head import RANKERS
-    rankers = sorted(m for m, meta in ms.items() if meta.get("variant") in RANKERS and meta.get("stage") == "labels")
     base = next((m for m, meta in sorted(ms.items()) if meta.get("variant") not in RANKERS), None)
-    if not rankers or base is None:
-        return {}
+    out = {}
+    for v in RANKERS:
+        rankers = sorted(m for m, meta in ms.items() if meta.get("variant") == v and meta.get("stage") == "labels")
+        if rankers and base is not None:
+            t = _ranking_arm(cfg, root, rankers, base)
+            if t:
+                out[v] = t
+    return out
+
+
+def _ranking_arm(cfg, root: Path, rankers: list, base: str) -> dict:
+    from rerank.data.splits import split_spec
     splits = sorted({f.stem for f in (root / rankers[0]).glob("*.npz")} - {"calib", "val", "qtrain"})
     out = {}
     for s in splits:
@@ -385,7 +396,9 @@ def build(cfg, tag: str) -> dict:
                                           "T2_f1_hurdle_vs_indep": ("attn_hurdle", "attn_indep", "sub", "f1_ef1", 1),
                                           "A1_brier_2blocks_vs_1": ("attn_hurdle_b2", "attn_hurdle", "ord", "brier_judged", -1),
                                           "A2_brier_features_vs_scores": ("attn_hurdle", "attn_hurdle_score", "ord", "brier_judged", -1),
-                                          "A3_brier_attn_vs_ffn_indep": ("attn_indep", "ffn_indep", "ord", "brier_judged", -1)}.items():
+                                          "A3_brier_attn_vs_ffn_indep": ("attn_indep", "ffn_indep", "ord", "brier_judged", -1),
+                                          "A4_f1_decision_loss": ("attn_indep_dec", "attn_indep", "sub", "f1_ef1", 1),
+                                          "A5_brier_rcr_vs_rank": ("attn_rank_rcr", "attn_rank", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -404,13 +417,14 @@ def build(cfg, tag: str) -> dict:
     res["ranking"] = ranking_table(cfg, root, ms)
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
     md = tables_md(res, ms)
-    if res["ranking"]:
-        md += ("\n\n## Candidate-aware ranker (attn_rank) vs the frozen reranker's order\n\n"
-               "Seed-averaged per query; paired bootstrap 95% CI and sign-flip p. Selected on seldev MRR@10 only.\n\n"
-               "| split | metric | frozen | attn_rank | diff | 95% CI | p | queries |\n|---|---|---|---|---|---|---|---|\n"
+    for v, tab in res["ranking"].items():
+        md += (f"\n\n## Candidate-aware ranker ({v}) vs the frozen reranker's order\n\n"
+               "Seed-averaged per query; paired bootstrap 95% CI and sign-flip p. Selected on seldev MRR@10 only."
+               + (" Listwise loss on the head's own sigmoid probabilities (RCR, Bai et al. 2023)." if v.endswith("_rcr") else "")
+               + f"\n\n| split | metric | frozen | {v} | diff | 95% CI | p | queries |\n|---|---|---|---|---|---|---|---|\n"
                + "\n".join(f"| {s} | {r['metric']} | {r['raw']:.4f} | {r['ranker']:.4f} | {r['mean']:+.4f} | "
                            f"[{r['ci_low']:+.4f}, {r['ci_high']:+.4f}] | {r['p']:.3f} | {r['n']} |"
-                           for s, r in res["ranking"].items()) + "\n")
+                           for s, r in tab.items()) + "\n")
     (out_dir / "tables.md").write_text(md)
     try:
         figures(res, per_query, ms, out_dir / "figs")
@@ -514,7 +528,7 @@ def tables_md(res: dict, ms: dict) -> str:
         for tgt, row in e.get("conformal", {}).items():
             c = lambda sp: (f"{_f(row[sp]['coverage'],3)} / {_f(row[sp]['mean_set_size'],1)}" if sp in row else "—")
             L.append(f"| {m} | {tgt} | {c('dev')} | {c('dl19')} | {c('dl20')} |")
-    L += ["", "## Tests: T1, T2 primary (Holm); A1 depth / A2 feature / A3 independent-arm attention ablations secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Tests: T1, T2 primary (Holm); A1–A5 ablations secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "

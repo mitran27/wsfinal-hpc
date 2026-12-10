@@ -3,9 +3,9 @@
 # dependencies, so one paste runs the whole chain. Safe to re-run: finished jobs are skipped, queued ones reused.
 #   bash jobs/qwave.sh
 # Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
-#   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN, 7 arms)  ->  ext <b> [+ qtrain58]
+#   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN; 9 arms)  ->  ext <b> [+ qtrain58]
 #                         qcache <b> extra  ->  apply <b> (after ext)
-#   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (7 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
+#   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (9 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
 source "$(dirname "$0")/env.sh"
 cd $R

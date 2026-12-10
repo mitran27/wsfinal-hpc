@@ -22,6 +22,7 @@ from rerank.q.head import hurdle_terms
 WEAK, MASK_TOP, SOFT = 0.2, 3, 0.5
 W_PASS, W_SET, W_NLL, W_RPS = 1.0, 0.5, 0.25, 0.25
 W_RANK = 1.0                                                     # listwise loss of the attn_rank residual
+W_DEC, DEC_TAU = 1.0, 0.05                                       # decision loss of attn_indep_dec
 
 
 def targets(batch: dict, threshold: int) -> dict:
@@ -92,13 +93,42 @@ def objective(out: dict, batch: dict, threshold: int, hurdle: bool, teacher: boo
             loss = loss + W_RPS * loss_rps
             logs["rps"] = float(loss_rps.detach())
     if "r_eff" in out and hp.any():                              # listwise: -log sum_{pos} softmax(s)_i, per pool
-        sc = (out["r_eff"] / batch["r"].std().clamp(min=1e-6)).masked_fill(~out["valid"], float("-inf"))
+        if out.get("rcr"):                                       # RCR: on log b_i, the calibrated scores themselves
+            sc = h["logb"].masked_fill(~out["valid"], float("-inf"))
+        else:
+            sc = (out["r_eff"] / batch["r"].std().clamp(min=1e-6)).masked_fill(~out["valid"], float("-inf"))
         pos = sc.masked_fill(~(y > 0), float("-inf"))
         loss_rank = (torch.logsumexp(sc[hp], 1) - torch.logsumexp(pos[hp], 1)).mean()
         loss = loss + W_RANK * loss_rank
         logs["rank"] = float(loss_rank.detach())
+    if out.get("dec"):
+        loss_dec = decision_loss(h, y, out["valid"], out.get("r_eff", batch["r"]), t["w_set"])
+        loss = loss + W_DEC * loss_dec
+        logs["dec"] = float(loss_dec.detach())
     logs.update({"pass": float(loss_pass.detach()), "set": float(loss_set.detach()), "nll": float(loss_nll.detach())})
     return loss, logs, h, t
+
+
+def decision_loss(h: dict, y: torch.Tensor, valid: torch.Tensor, order: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Choppy-style expected-metric loss on the head's own probabilities. Returning the top k (k = 0..n, by order) is
+    scored by the model's expected F1, EF1_k = 2 sum_{i<=k} p_i / (k + sum_i p_i), and EF1_0 = P(no relevant passage);
+    pi = softmax(EF1 / DEC_TAU) relaxes the argmax the decision layer takes; loss = -sum_k pi_k F1_true(k), per-pool
+    weights w (positive-removed pools 0.2, as for the set loss)."""
+    s = order.masked_fill(~valid, float("-inf"))
+    idx = s.argsort(1, descending=True)
+    p = (h["log_p"].exp() * valid).gather(1, idx)
+    ys = y.gather(1, idx)
+    vs = valid.gather(1, idx)
+    k = vs.float().cumsum(1)
+    ef1 = 2 * p.cumsum(1) / (k + p.sum(1, keepdim=True)).clamp(min=1e-6)
+    ef1 = torch.cat([(1 - h["log_a"].exp())[:, None], ef1], 1)
+    npos = ys.sum(1, keepdim=True)
+    f1 = 2 * ys.cumsum(1) / (k + npos).clamp(min=1e-6)
+    f1 = torch.cat([(npos == 0).float(), f1], 1)
+    ok = torch.cat([torch.ones_like(vs[:, :1]), vs], 1)
+    pi = (ef1 / DEC_TAU).masked_fill(~ok, float("-inf")).softmax(1)
+    per = -(pi * f1).sum(1)
+    return (per * w).sum() / w.sum().clamp(min=1e-9)
 
 
 def brier_terms(h: dict, t: dict, valid: torch.Tensor) -> torch.Tensor:
