@@ -535,7 +535,7 @@ def tables_md(res: dict, ms: dict) -> str:
         bs = [mm.get("best_step") for mm in metas if mm.get("best_step") is not None]
         L.append(f"| {g} | {len(metas)} | {sorted({mm.get('trainer', 1) for mm in metas})} | {sorted({mm.get('lr') for mm in metas})} | "
                  f"{_f(float(np.mean(bs)) if bs else None, 0)} | {sum(b == 0 for b in bs)} | "
-                 f"{sum(mm.get('nonfinite_steps', 0) or 0 for mm in metas)} | {_f(float(np.mean([mm['seldev_brier'] for mm in metas])), 5)} |")
+                 f"{sum(mm['nonfinite_steps'] for mm in metas if 'nonfinite_steps' in mm) if any('nonfinite_steps' in mm for mm in metas) else '— (not counted)'} | {_f(float(np.mean([mm['seldev_brier'] for mm in metas])), 5)} |")
     return "\n".join(L) + "\n"
 
 
