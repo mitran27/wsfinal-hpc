@@ -1,74 +1,91 @@
 #!/bin/bash
-# LayaRanker-Q wave 3 (transfer, candidate-pool robustness, two more backbones): submits every job with Slurm
-# dependencies, so one paste runs the whole chain. Safe to re-run: finished jobs are skipped, queued ones reused.
-#   bash jobs/qwave.sh
-# Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
-#   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN; 10 arms)  ->  ext <b> [+ qtrain58]
-#                         (ext: Laya teaches how a decision model behaves -- answer or abstain, how many passages are
-#                          relevant, where to cut -- never relevance or order, to attn_hurdle and to the decision head;
-#                          the other five screened rerankers teach the same behaviour as a second, separate arm; each
-#                          against a matched continuation; the rerankers stay the backbones)
-#                         (ext also learns ranking from the labels + the six screened rerankers' vote: each
-#                          labels-attn_rank_rcr seed continues with the vote as a listwise teacher (vote_rank) vs a
-#                          matched continuation (cont_rank); report: tests R1-R4, first-stage pool table, diversity
-#                          parameter table on TREC DL)
-#                         qcache <b> extra  ->  apply <b> (after ext)
-#   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (10 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
-#   stacked backbone (ettin400 + qwen4b features, ettin400's ranking):  heads stack  ->  ext stack;
-#                         apply stack after both rerankers' transfer caches. It carries the FINAL ARCHITECTURE:
-#                         stacked features -> candidate-aware set head (width 512, 2 blocks, [SET] token, no positions)
-#                         trained on labels + expected-F1 cut loss -> Laya teaches decision behaviour -> 5-seed ensemble
-#                         -> shift (+ temperature if it wins on seldev) -> decision layer; model folder
-#                         out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens; report tests F1-F4, A14;
-#                         the folder ranks by Ettin's order or the two rerankers' vote (default: better seldev MRR@10)
-#                         and takes a diversity parameter (qdecide --diversity lam, --ranking reranker|vote)
-#   every report job also writes usable model folders (out/<job>/bundles; download: bash jobs/pack.sh bundles)
-#   budget: ~80 A100 h in all (retrain ~3 h and ext ~3.3 h per backbone sample; caching bgem3/gtemb ~3 h; teach ~5 h;
-#           stack ~9 h)
-#   Laya teacher scores on qtrain/calib/seldev (and qtrain58) already exist from the qt-laya* jobs
-#   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
+# LayaRanker-Q wave 3 in four phases. Start a phase, wait for its jobs, run the check, paste the check to Claude,
+# and start the next phase only when the check says so (or after a correction). ~70 A100 h in all.
+#   bash jobs/qwave.sh 1      HEADS: trainer v2 on Ettin-400m and Qwen3-4B (10 arms each), the stacked backbone's heads
+#                             (h = [h_Ettin400 ; h_Qwen4B ; z_Qwen4B], Ettin's ranking); meanwhile the caches and Laya
+#                             teacher scores later phases need (transfer pools; BGE-M3 and GTE caches)       ~18 A100 h
+#   bash jobs/qwave.sh 2      TEACHING: on Ettin-400m, Qwen3-4B and the stack, Laya teaches how a decision model
+#                             behaves (answer or abstain, how many are relevant, where to cut -- never relevance or
+#                             order); the other screened rerankers teach the same as a separate arm; RLCD; the final
+#                             head (width 512, 2 blocks) on the stack; each against a matched continuation; a report
+#                             right after. Meanwhile: heads on eight more backbone samples (Ettin-1B/150M,
+#                             Qwen3-0.6B/8B, Ettin/Qwen on all 58k training queries, BGE-M3, GTE)             ~30 A100 h
+#   bash jobs/qwave.sh 3      FINAL ARCHITECTURE + TRANSFER: the stack's final model folder
+#                             (out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens, with decisions_eval.md)
+#                             and transfer / dense / hybrid pools for the stack, Ettin, Qwen; teaching on the rest ~18 A100 h
+#   bash jobs/qwave.sh 4      TRANSFER on the other backbones                                                  ~4 A100 h
+#   bash jobs/qwave.sh check [1-4]   state and health of each phase's jobs (heads trained, no NaN steps, gates, key
+#                             tests, final folder); ends with a verdict line. Results: bash jobs/pack.sh (+ bundles)
+# Every phase is safe to re-run: finished jobs are skipped, queued ones reused, failed ones resubmitted (they resume);
+# a prerequisite still running from an earlier phase becomes a Slurm dependency.
+# Ranking: by Ettin-400m's order. The six rerankers' vote lost to Ettin-400m alone on seldev MRR@10 (0.661 vs 0.670)
+# and dev (0.649 vs 0.656), with +0.01 nDCG@10 on TREC DL only (CPU probe), so no vote-taught ranker is trained
+# (RERANK_Q_VOTE=1 would add it); the report still compares the votes (R1/R2, CPU) and the labels-trained
+# candidate-aware rankers (on the stack: a fusion of both rerankers learnt from labels) are the data-driven ranking test.
+# Needs: bash jobs/q_prep.sh once. Laya teacher scores on qtrain/calib/seldev come from the earlier qt-laya* jobs.
 source "$(dirname "$0")/env.sh"
 cd $R
 jid() { squeue -h -u $USER -n "$1" -o %i | head -1; }                     # queued/running job of that name, or empty
 dep() { local d=""; for i in "$@"; do [ -n "$i" ] && d="${d:+$d:}$i"; done; echo "$d"; }
 go() { local tag=$1; shift; "$@" 2>&1 | sed "s/^/  /" >&2; jid $tag; }     # submit (messages to stderr), print its id
+OTHER="ettin1b ettin150 qwen06 qwen8b"
+
+p1() {
+  echo "== phase 1: heads (Ettin-400m, Qwen3-4B, stack) + caches and teachers for later phases"
+  for b in ettin400 qwen4b; do AFTER= go q6-$b bash jobs/qstage.sh retrain $b > /dev/null; done
+  AFTER= go q1-stack bash jobs/qstage.sh heads stack > /dev/null
+  for b in ettin400 qwen4b; do AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra > /dev/null; done
+  for b in bgem3 gtemb; do AFTER= go q0-$b bash jobs/qcache.sh $b > /dev/null; done
+  bash jobs/qstage.sh teach extra
+}
+p2() {
+  echo "== phase 2: teaching on Ettin-400m, Qwen3-4B, stack + heads on the other backbones"
+  AFTER=$(jid q6-ettin400) go q2-ettin400 bash jobs/qstage.sh ext ettin400 > /dev/null
+  AFTER=$(jid q6-qwen4b) go q2-qwen4b bash jobs/qstage.sh ext qwen4b > /dev/null
+  AFTER=$(jid q1-stack) go q2-stack bash jobs/qstage.sh ext stack > /dev/null
+  for b in $OTHER; do AFTER= go q6-$b bash jobs/qstage.sh retrain $b > /dev/null; done
+  for b in ettin400 qwen4b; do AFTER= go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58 > /dev/null; done
+  for b in bgem3 gtemb; do AFTER=$(jid q0-$b) go q1-$b bash jobs/qstage.sh heads $b > /dev/null; done
+  for b in $OTHER bgem3 gtemb; do AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra > /dev/null; done
+}
+p3() {
+  echo "== phase 3: final architecture + transfer (stack, Ettin-400m, Qwen3-4B) + teaching on the other backbones"
+  local x=$W/work/features
+  if [ -z "$(jid q0-ettin400-extra)$(jid q0-qwen4b-extra)" ] && ! { [ -s $x/ettin-reranker-400m-v1-L512/x-scifact/scores.npy ] &&
+       [ -s $x/qwen3-reranker-4b-L512/x-scifact/scores.npy ]; }; then
+    echo "  q3-stack: the Ettin/Qwen transfer caches are missing; rerun phase 1 (its qcache jobs resume)"
+  else
+    AFTER=$(dep $(jid q0-ettin400-extra) $(jid q0-qwen4b-extra) $(jid q2-stack) $(jid q6-ettin400)) \
+      go q3-stack bash jobs/qstage.sh apply stack > /dev/null
+  fi
+  for b in ettin400 qwen4b; do AFTER=$(dep $(jid q0-$b-extra) $(jid q2-$b)) go q3-$b bash jobs/qstage.sh apply $b > /dev/null; done
+  for b in $OTHER; do AFTER=$(jid q6-$b) go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
+  for b in bgem3 gtemb; do AFTER=$(jid q1-$b) go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
+  for b in ettin400 qwen4b; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
+}
+p4() {
+  echo "== phase 4: transfer on the other backbones"
+  for b in $OTHER bgem3 gtemb; do AFTER=$(dep $(jid q0-$b-extra) $(jid q2-$b)) go q3-$b bash jobs/qstage.sh apply $b > /dev/null; done
+}
+check() {
+  squeue -h -u $USER -o '%j %T %M' > $W/logs/queue.txt 2>/dev/null
+  used=$(sshare -n --format=GrpTRESRaw%160 --account=cs_gy_6643-2026fa 2>/dev/null | grep -o 'gres/gpu=[0-9]*' | head -1 | cut -d= -f2)
+  py $R/jobs/qcheck.py $W $W/logs/queue.txt "${used:-}" "${1:-all}"
+}
+
+case $1 in
+  1|2|3|4) ;;
+  check) check $2; exit ;;
+  *) awk 'NR > 1 && /^#/ {print; next} NR > 1 {exit}' "$0"; exit 1 ;;
+esac
 if [ ! -s $W/work/external/scifact/passages.tsv ]; then          # transfer bundle ships in this repo (inputs/xbundle)
   mkdir -p $W/work/external $W/work/candidates
   cp -r $R/inputs/xbundle/external/. $W/work/external/ && cp $R/inputs/xbundle/candidates/*.tsv $W/work/candidates/ \
     && echo "transfer bundle installed: $(ls $W/work/external | wc -l) collections"
 fi
 [ -s $W/work/external/scifact/passages.tsv ] || { echo "STOP: transfer bundle missing (git pull?)"; exit 1; }
-
-# 1) heads again with trainer v2, then extensions from them (submitted first: everything in the report needs them)
-for b in ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b; do
-  echo "== $b: retrain heads -> ext"
-  H=$(AFTER= go q6-$b bash jobs/qstage.sh retrain $b)
-  E=$(AFTER=$H go q2-$b bash jobs/qstage.sh ext $b)
-  E58=""; case $b in ettin400|qwen4b)
-    H58=$(AFTER= go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58)
-    E58=$(AFTER=$H58 go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58);; esac
-  printf -v "EXT_$b" %s "$(dep $E $E58)"                        # per-backbone ext job ids (bash 3 safe)
-done
-# 2) transfer / pool-robustness caches, then every head on them
-for b in ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b; do
-  echo "== $b: transfer caches -> apply"
-  X=$(AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra)
-  v=EXT_$b; AFTER=$(dep $X ${!v}) go q3-$b bash jobs/qstage.sh apply $b > /dev/null
-done
-for b in bgem3 gtemb; do
-  echo "== $b (new backbone)"
-  C=$(AFTER= go q0-$b bash jobs/qcache.sh $b)
-  H=$(AFTER=$C go q1-$b bash jobs/qstage.sh heads $b)
-  X=$(AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra)
-  E=$(AFTER=$H go q2-$b bash jobs/qstage.sh ext $b)
-  AFTER=$(dep $X $E) go q3-$b bash jobs/qstage.sh apply $b > /dev/null
-done
-echo "== stack: ettin400 + qwen4b features (the best reranker of each family), ettin400's ranking"
-H=$(AFTER= go q1-stack bash jobs/qstage.sh heads stack)
-E=$(AFTER=$H go q2-stack bash jobs/qstage.sh ext stack)
-# apply + report after both transfer caches and ettin400's own heads (report tests S1/S2 compare against them)
-AFTER=$(dep $(jid q0-ettin400-extra) $(jid q0-qwen4b-extra) $(jid q6-ettin400) $E) go q3-stack bash jobs/qstage.sh apply stack > /dev/null
-echo "== teachers on the transfer pools"; bash jobs/qstage.sh teach extra
+p$1
 for t in $(squeue -h -u $USER -t PENDING -o %j | grep -E '^q[0-9t]-'); do bash jobs/publish.sh $t SUBMITTED "" nopush; done
 bash jobs/publish.sh --push
 echo; squeue -u $USER -o '%.10i %.24j %.8T %.10M %.10l %R' | grep -E "JOBID| q[0-9t]-"
+echo "when these jobs have finished:  bash jobs/qwave.sh check $1"

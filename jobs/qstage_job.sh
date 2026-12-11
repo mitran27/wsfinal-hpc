@@ -18,11 +18,10 @@ report_all() {   # build the LayaRanker-Q report on Torch for each training samp
     [ -f "$W/work/q/$d/labels_summary.json" ] || continue
     rerank q-report --backbone "$d" > "$O/report_$d.txt" 2>&1 && echo "report $d built" | tee -a $LOG || echo "report $d FAILED (see report_$d.txt)" | tee -a $LOG
     [ -d "$W/work/q/$d/report" ] && { mkdir -p "$O/report/$d"; cp -r "$W/work/q/$d/report/." "$O/report/$d/"; }
-    local ms="distill_dec:ens distill_rr:ens attn_indep_dec:ens attn_rank_rcr:ens vote_rank:ens"
+    local ms="distill_dec:ens distill_rr:ens attn_indep_dec:ens attn_rank_rcr:ens"
     [[ $d == stack-* ]] && ms="distill_dec-xl:ens $ms"      # the final architecture (bundles/<stack>/distill_dec-xl-ens)
     for m in $ms; do   # usable model folders (rerank qdecide): the decision head taught by Laya / by the other
-      # rerankers / labels only, the candidate-aware ranker (labels; labels + the rerankers' vote); each a seed
-      # ensemble + calibration
+      # rerankers / labels only, the candidate-aware ranker; each a seed ensemble + calibration
       rerank qbundle --backbone "$d" --model "$m" "$O/bundles/$d/${m/:/-}" >> "$O/report_$d.txt" 2>&1 \
         && echo "model folder $d/${m/:/-} built" | tee -a $LOG || echo "model folder $d/$m not built (see report_$d.txt)" | tee -a $LOG
     done
@@ -47,7 +46,8 @@ case $QSTAGE in
          run qscreen || RC=1
          [ $RC = 0 ] && { run qext --backbone $QARG || RC=1; }
          mkdir -p $O/q $O/teachers; cp $W/work/teachers/screen.json $O/teachers/ 2>/dev/null
-         cp -r "$W/work/q/$D" $O/q/ ;;
+         cp -r "$W/work/q/$D" $O/q/
+         report_all "$D" ;;                             # teaching results (A6-A15, F1-F4, S1/S2) right after the phase
   apply) run qapply --backbone $QARG || RC=1
          ( cd $W/work/q && find "$QARG" "$QARG+qtrain58" \( -name 'x-*.npz' -o -name '*-dense.npz' -o -name '*-hybrid.npz' \
              -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done )

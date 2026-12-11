@@ -422,10 +422,20 @@ def _vote_targets(cfg: Config, pids: list) -> dict | None:
     return {"t_vote": np.mean(zs, 0).astype(np.float32), "voters": used} if len(zs) >= 2 else None
 
 
+VOTE = __import__("os").environ.get("RERANK_Q_VOTE", "0") == "1"
+VOTE_OFF = ("not run: ranking by the six rerankers' vote lost to Ettin-400m alone on seldev MRR@10 (0.661 vs 0.670) "
+            "and dev (0.649 vs 0.656) in the CPU probe on frozen scores; RERANK_Q_VOTE=1 runs it")
+
+
 def _vote_ranking(cfg: Config, tag: str, device, caches: dict, report: dict) -> None:
     """Ranking learnt from the labels and from the rerankers' vote: each labels-attn_rank_rcr seed continues with the
     vote as a listwise teacher (vote_rank) against the same steps without it (cont_rank). Both keep their last step
-    (fixed length, no selection), so the comparison isolates the teacher."""
+    (fixed length, no selection), so the comparison isolates the teacher. Off unless RERANK_Q_VOTE=1 (VOTE_OFF says
+    why); the labels-trained candidate-aware rankers (attn_rank, attn_rank_rcr; on the stack a learnt fusion of both
+    rerankers) remain the data-driven ranking test."""
+    if not VOTE:
+        report["vote_rank"] = VOTE_OFF
+        return
     tr = caches["qtrain"]
     vt = _vote_targets(cfg, tr.pids)
     report["voters"] = vt["voters"] if vt else []
