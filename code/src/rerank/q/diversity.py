@@ -97,3 +97,25 @@ def dedup_gains(gains: np.ndarray, S: np.ndarray, order: np.ndarray) -> np.ndarr
             seen.append(i)
         out.append(g)
     return np.array(out, dtype=float)
+
+
+def pool_texts(cfg, split: str, pids) -> dict:
+    """Texts of a split's candidate passages, cached in work/texts/<split>.json (scratch only: never packed, never
+    published), so model folders and reports do not rescan the collection."""
+    import json
+    import os
+
+    from rerank.data import io
+    from rerank.data.extra import collection_path
+    f = cfg.work / "texts" / f"{split}.json"
+    want = {str(x) for x in pids}
+    have = json.loads(f.read_text()) if f.exists() else {"requested": [], "texts": {}}
+    if want <= set(have["requested"]):
+        return have["texts"]
+    req = want | set(have["requested"])
+    texts = io.load_collection(collection_path(cfg, split), req)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"requested": sorted(req), "texts": texts}))
+    os.replace(tmp, f)
+    return texts

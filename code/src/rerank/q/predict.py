@@ -9,34 +9,51 @@ A model folder ("bundle", written by `rerank qbundle`) holds everything inferenc
                        lowers the seldev Brier (two-parameter recalibration), the probability threshold with the best
                        mean F1, and split-conformal cut-offs for 90% / 95% coverage
 
-`LayaRankerQ.load(folder).predict(query, passages)` returns one report per query. Every quantity comes from the same
-calibrated probabilities, so each one is usable on its own (RAG context size, "no results" pages, query difficulty,
-recall budgets, guaranteed-coverage sets), whether or not the head beats a global Platt fit on a given metric:
+`LayaRankerQ.load(folder).predict(query, passages, ids, ranking=None, diversity=0.0)` returns one response per query.
+Every number comes from the same calibrated probabilities, so each part is usable on its own:
 
-  per passage  rank (frozen and, for ranker heads, the head's), raw and adjusted score, P(relevant), the independent
-               P(relevant) b_i before the set factor, a Venn-Abers interval [p0, p1] and its point estimate (Vovk & Petej
-               2014), uncertainty (entropy, bits), returned / in-threshold / in-conformal / in-recall-controlled flags,
-               P(first relevant passage is this one),
-               spread of P(relevant) across the ensemble's heads (model uncertainty)
-  per query    P(any relevant passage), expected number of relevant passages and its distribution, expected
-               precision / recall at 1, 3, 5, 10, P(a relevant passage in the top k) and the smallest k reaching 90% /
-               95% of it (context size for RAG), expected reciprocal rank, the expected-F1 curve U(k), ensemble
-               disagreement (mutual information, bits: high = the heads disagree, e.g. out of domain)
-  decisions    expected-F1 return set or abstention (with confidence = best U(k>0) - U(0)); threshold set; conformal
-               sets with a coverage guarantee; smallest k reaching 90% expected recall; largest k keeping 80% expected
-               precision; fixed top 10; conformal recall control: sets whose expected share of missed relevant
-               passages is at most 10% / 20% (conformal risk control, Angelopoulos et al. 2022)
-               selective answering with the top passage at a guaranteed precision (80% / 90%, Learn-then-Test);
-               cost_sensitive(report, cost_fp, cost_fn, cost_per_item) for any application's own costs
+  query_level  P(any relevant passage), expected number of relevant passages and its distribution, expected precision
+               / recall at 1, 3, 5, 10, P(a relevant passage in the top k) and the smallest k reaching 90% / 95% of it,
+               expected reciprocal rank, the expected-F1 curve U(k), uncertainty and ensemble disagreement (bits)
+  rankings     the final ranking (the chosen one, diversified when diversity > 0), the frozen reranker's, by calibrated
+               probability, the chosen one before diversification, the two rerankers' vote (stacked folders), the
+               ranker head's own (ranker heads in vote mode) and a diversified one (lam = diversity, or 0.5)
+  diversity    with passage texts: near-duplicate pairs, intra-list similarity and expected distinct relevant passages
+               in the top 10 of the final and of the diversified ranking (rerank.q.diversity)
+  decisions    26 decision models; each gives its rule, the returned ids in ranking order and the same calibrated
+               expectations (E[F1] exact under the model, expected relevant / precision / recall, P(at least one
+               relevant), expected distinct relevant passages):
+                 utility     expected_f1 (the main decision, k = 0 abstains), expected_f0.5, expected_f2
+                 threshold   the calib threshold with the best mean F1
+                 cost        Bayes rules for a missed : wrong cost of 1:1, 3:1, 1:3 (with expected cost);
+                             cost_sensitive(response, cost_fp, cost_fn, cost_per_item) for any other costs
+                 three-way   accept / defer to a person / reject (Chow's rule, deferral cost 0.2)
+                 guarantee   conformal sets (P(set holds a relevant passage) >= 90% / 95%), conformal recall control
+                             (expected share kept >= 80% / 90%, Angelopoulos et al. 2022), selective answering with the
+                             most probable passage at a guaranteed precision (80% / 90%, Learn-then-Test)
+                 budget      top 1 / 3 / 5 / 10, smallest k with 90% / 95% of P(any relevant), 90% expected recall,
+                             80% expected precision
+                 diversity   expected-F1 cut of the diversified ranking; RAG context within 256 / 512 words that
+                             maximises the expected number of distinct relevant passages
+                 routing     answer with one passage (if it passes the 90%-precision test), return a set, or abstain
+  decision     the main decision again (expected F1), with its confidence U(best k > 0) - U(0)
+  passages     per passage: rank in every ranking, raw and adjusted score, P(relevant), independent P(relevant), a
+               Venn-Abers interval and point estimate (Vovk & Petej 2014), uncertainty (bits), P(first relevant
+               passage is this one), ensemble spread, redundancy, P(novel relevant), the near-duplicate it repeats,
+               the three-way label and every decision model that returns it
+  settings     the ranking used ("reranker" or "vote"), the diversity lam, whether texts were given
+Each model folder also scores every decision model on held-out queries (decisions_eval.md / .json: TREC DL fully
+judged subpools and zero-relevant pools, MS MARCO dev with the guarantee checks).
 A bundle may hold several heads (`--model <variant>:ens`, every seed): their logits are averaged, the deep-ensemble recipe
 that stays best calibrated under dataset shift (Ovadia et al. 2019). A head trained on a stack of two rerankers
 (rerank.q.stack) gets a folder whose model.json names both; live scoring then runs both rerankers.
 
 Two parameters of predict():
-  ranking    "reranker" (the frozen reranker's order) or, for a stacked folder, "vote" (equal-weight vote of its two
-             rerankers, calib-standardised); the default is the one with the better seldev MRR@10 (model.json)
-  diversity  lam in [0, 1]: with passage texts the report adds redundancy, P(novel relevant), the expected number of
-             distinct relevant passages and, for lam > 0, a diversified ranking and return set (rerank.q.diversity)
+  ranking    "reranker" (the frozen reranker's order; ranker heads: their adjusted order) or, for a stacked folder,
+             "vote" (equal-weight vote of its two rerankers, calib-standardised); the default is the one with the
+             better seldev MRR@10 (model.json)
+  diversity  lam in [0, 1] (needs passage texts): 0 keeps the ranking, 1 greedily maximises the expected number of
+             distinct relevant passages; every list decision then uses the diversified ranking
 """
 
 from __future__ import annotations
@@ -44,6 +61,7 @@ from __future__ import annotations
 import json
 import math
 import shutil
+from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
 
@@ -329,8 +347,124 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
                                                  "source": f"{qdir.name}/{model if len(names) > 1 else names[0]}",
                                                  "window": WINDOW, "init": init, "ranking": ranking}, indent=2))
     (dest / "calibration.json").write_text(json.dumps(calib, indent=1))
+    try:                                                         # every decision model on held-out queries
+        ev = evaluate_decisions(cfg, qdir, names, calib, hurdle, ranking, tag)
+        if ev:
+            (dest / "decisions_eval.json").write_text(json.dumps(ev, indent=1))
+            (dest / "decisions_eval.md").write_text(_decisions_md(ev, f"{qdir.name}/{model}"))
+    except Exception as e:                                       # the folder itself is already complete
+        print(f"decision evaluation skipped: {e!r}", flush=True)
     return {"bundle": str(dest), "model": f"{qdir.name}/{model}", "heads": names,
             **{k: v for k, v in calib.items() if k not in ("venn_abers", "note")}}
+
+
+EVAL_DEV = 500                              # dev queries for the guarantee checks (the first ones of the export)
+
+
+def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, ranking: dict, tag: str) -> dict:
+    """Every decision model of a folder on held-out queries, scored from its heads' exports with the inference code
+    (the folder's default ranking, diversity 0): TREC DL fully judged subpools (relevance = grade >= 2: exact
+    precision and recall; zero-relevant pools: how often a model returns nothing) and the first EVAL_DEV dev queries
+    (sparse labels, grade >= 1: the queries the guarantees are calibrated for)."""
+    from rerank.decision import set_scores
+    from rerank.q import diversity as D
+    from rerank.q import stack
+    acc, fam = {}, {}
+    for s in ("dl19", "dl20", "dev"):
+        files = [qdir / m / f"{s}.npz" for m in names]
+        if not all(f.exists() for f in files):
+            continue
+        ex = decide.scale_export(decide.average_exports([decide.Export.load(f) for f in files]),
+                                 calib.get("scale_b", 1.0), calib.get("scale_a", 1.0))
+        dl = s.startswith("dl")
+        r_all = ex.r
+        if ranking.get("default") == "vote":                     # the stack's vote, as the folder ranks by default
+            from rerank.q.report import _vote
+            v = _vote(cfg, s, stack.parts(cfg, tag), ex)
+            r_all = ex.r if v is None else v
+        texts = D.pool_texts(cfg, s, ex.pid) if dl else None
+        for kind in (("sub", "zero") if dl else ("ord",)):
+            group = "dl_zero" if kind == "zero" else ("dl" if dl else "dev")
+            pools = list(ex.pools(kind))[: None if dl else EVAL_DEV]
+            for i, sl in pools:
+                ids = [str(x) for x in ex.pid[sl]]
+                rel = {x for x, g in zip(ids, ex.grade[sl]) if g >= (2 if dl else 1)}
+                tx = [texts.get(x, "") for x in ids] if texts is not None else None
+                S = D.similarity(tx) if tx is not None else None
+                rep = report(ex.z[sl], float(ex.set_logit[i]), ex.r[sl], r_all[sl], ids, hurdle, calib, texts=tx, sim=S)
+                at = {x: j for j, x in enumerate(ids)}
+                for name, e in rep["decisions"].items():
+                    fam[name] = e["family"]
+                    rec = acc.setdefault(group, {}).setdefault(name, defaultdict(list))
+                    ret = e["returned"]
+                    sc = set_scores(ret, rel)
+                    rec["f1"].append(sc["f1"])
+                    rec["expected_f1"].append(e["expected"]["f1"])
+                    rec["size"].append(len(ret))
+                    rec["empty"].append(float(not ret))
+                    if ret:
+                        rec["precision"].append(sc["precision"])
+                    if rel:
+                        rec["recall"].append(len(set(ret) & rel) / len(rel))
+                        rec["hit"].append(float(bool(set(ret) & rel)))
+                    if S is not None and ret and rel:
+                        gains = np.array([1.0 if x in rel else 0.0 for x in ids])
+                        rec["distinct_relevant"].append(
+                            float(D.dedup_gains(gains, S, np.array([at[x] for x in ret])).sum()))
+                    if name == "route":
+                        for act in ("single_answer", "return_set", "abstain"):
+                            rec[f"share_{act}"].append(float(e["action"] == act))
+    out = {g: {n: {"family": fam[n], "queries": len(r["f1"]), **{k: float(np.mean(v)) for k, v in r.items()},
+                   **({"answered": len(r["precision"])} if "precision" in r else {}),
+                   **({"with_relevant": len(r["hit"])} if "hit" in r else {})}
+               for n, r in d.items()} for g, d in acc.items()}
+    if out:
+        out["protocol"] = {"dl": "TREC DL 2019 + 2020 fully judged subpools, relevance = grade >= 2",
+                           "dl_zero": "zero-relevant DL pools: the right answer is to return nothing",
+                           "dev": f"first {EVAL_DEV} MS MARCO dev queries, relevance = grade >= 1 (sparse labels)",
+                           "ranking": ranking.get("default", "reranker"), "diversity": 0.0}
+    return out
+
+
+def _decisions_md(ev: dict, name: str) -> str:
+    f = lambda x, d=3: "—" if x is None else f"{x:.{d}f}"
+    dl, z, dv = ev.get("dl", {}), ev.get("dl_zero", {}), ev.get("dev", {})
+    L = [f"# Decision models of {name} on held-out queries", "",
+         "TREC DL 2019 + 2020 fully judged subpools (relevance = grade ≥ 2: exact precision and recall) and their "
+         "zero-relevant pools (the right answer there is to return nothing); the first "
+         f"{EVAL_DEV} MS MARCO dev queries (sparse labels; the queries the guarantees are calibrated for). Expected F1 "
+         "is the model's own estimate before seeing any label; precision is over non-empty answers. Ranking: "
+         f"{ev.get('protocol', {}).get('ranking', 'reranker')}; diversity 0 (the diversified and context decisions use "
+         "their own lam and word budgets).", "",
+         "| Decision model | family | DL F1 expected | DL F1 | DL precision | DL recall | DL mean size | DL distinct "
+         "relevant | DL zero pools: returns nothing | dev hit rate | dev precision | dev mean size |",
+         "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for n in (dl or dv):
+        a, b, c = dl.get(n, {}), z.get(n, {}), dv.get(n, {})
+        fam = (a or c).get("family", "")
+        L.append(f"| {n} | {fam} | {f(a.get('expected_f1'))} | {f(a.get('f1'))} | {f(a.get('precision'))} | "
+                 f"{f(a.get('recall'))} | {f(a.get('size'), 1)} | {f(a.get('distinct_relevant'), 2)} | "
+                 f"{f(b.get('empty'), 2)} | {f(c.get('hit'))} | {f(c.get('precision'))} | {f(c.get('size'), 1)} |")
+    rows = []
+    for n, r in dv.items():
+        if n.startswith("conformal_"):
+            rows.append((n, "P(the set holds a relevant passage)", n.split("_")[-1], r.get("hit"), r.get("with_relevant")))
+        elif n.startswith("recall_controlled_"):
+            rows.append((n, "share of relevant passages kept", n.split("_")[-1], r.get("recall"), r.get("with_relevant")))
+        elif n.startswith("selective_top1_"):
+            rows.append((n, f"precision of answered queries (answered {f(1 - r.get('empty', 1.0), 2)})",
+                         n.split("_")[-1], r.get("precision"), r.get("answered", 0)))
+    if rows:
+        L += ["", "## Guarantees on dev (calibrated on calib; dev queries are exchangeable with calib)", "",
+              "| Decision model | guarantee | target | realized | queries (with a relevant passage / answered) |",
+              "|---|---|---|---|---|"]
+        L += [f"| {n} | {g} | ≥ {t} | {f(v)} | {q} |" for n, g, t, v, q in rows]
+    r = dl.get("route", {})
+    if r:
+        L += ["", f"Routing on DL: single answer {f(r.get('share_single_answer'), 2)}, return a set "
+                  f"{f(r.get('share_return_set'), 2)}, abstain {f(r.get('share_abstain'), 2)}; on zero-relevant pools "
+                  f"it abstains {f(z.get('route', {}).get('share_abstain'), 2)} of the time."]
+    return "\n".join(L) + "\n"
 
 
 # ---------------------------------------------------------------- inference
@@ -417,36 +551,123 @@ class LayaRankerQ:
         sl = float(np.mean([o["set_logit"][0] for o in outs])) * sa
         members = [decide.pool_probs(np.asarray(o["z"][0]) * sb, float(o["set_logit"][0]) * sa, self.hurdle,
                                      self.calib["delta_b"], self.calib["delta_a"])["p"] for o in outs] if len(outs) > 1 else None
-        r_eff = np.mean([o["r_eff"][0] for o in outs], 0) if outs[0].get("r_eff") else c.r
+        head_r = np.mean([o["r_eff"][0] for o in outs], 0) if outs[0].get("r_eff") else None   # ranker heads
         glog = np.mean([o["glog"][0] for o in outs], 0) if all(o.get("glog") for o in outs) else None
         mode = ranking or self.ranking
-        if mode == "vote":                                   # equal-weight vote of the two stacked rerankers
-            if not self.stack:
+        vote = None
+        if self.stack:                                       # equal-weight vote of the two stacked rerankers
+            vote = (c.r.astype(np.float64) - self.stack["a_mean"]) / self.stack["a_std"] + c.vec[:, -1].astype(np.float64)
+        others = {}
+        if mode == "vote":
+            if vote is None:
                 raise ValueError("ranking='vote' needs a stacked model folder (two rerankers)")
-            r_eff = (c.r.astype(np.float64) - self.stack["a_mean"]) / self.stack["a_std"] + c.vec[:, -1].astype(np.float64)
-        elif mode != "reranker":
+            r_eff = vote
+            if head_r is not None:
+                others["head"] = head_r
+        elif mode == "reranker":
+            r_eff = head_r if head_r is not None else c.r
+            if vote is not None:
+                others["vote"] = vote
+        else:
             raise ValueError(f"ranking must be 'reranker' or 'vote', not {mode!r}")
+        if diversity and texts is None:
+            raise ValueError("diversity needs the passage texts (predict(query, passages, ids, ...))")
         rep = report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
-                     model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity)
-        rep["ranking_mode"] = mode
+                     model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity,
+                     orders=others)
+        rep["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None}
         return rep
 
 
-# ---------------------------------------------------------------- the decision report
+# ---------------------------------------------------------------- the response
+FBETA = (0.5, 2.0)                  # precision-leaning and recall-leaning expected-F cuts next to F1
+COSTS = ((1, 1), (3, 1), (1, 3))    # Bayes rules: (cost of a missed relevant passage, cost of a wrong one returned)
+DEFER = 0.2                         # three-way decision: cost of deferring a passage to a person (an error costs 1)
+CONTEXT_WORDS = (256, 512)          # context budgets for retrieval-augmented generation (words)
+MIN_GAIN = 0.01                     # a context passage must add >= this many expected distinct relevant passages
+LAM_DEFAULT = 0.5                   # lam of the diversified decision when the request leaves diversity at 0
+SHOWN = 20                          # ids listed per ranking (every passage carries its position in each ranking)
+
+
 def _entropy_bits(p):
     p = np.clip(p, 1e-12, 1 - 1e-12)
     return -(p * np.log2(p) + (1 - p) * np.log2(1 - p))
 
 
+def _pb(p) -> np.ndarray:
+    """pmf of the number of relevant passages among independent Bernoulli(p_i) (Poisson binomial)."""
+    out = np.ones(1)
+    for x in np.asarray(p, dtype=np.float64):
+        out = np.append(out * (1 - x), 0.0) + np.insert(out * x, 0, 0.0)
+    return out
+
+
+def _expected_f(b, sel, a: float, u: float, beta: float = 1.0) -> float:
+    """E[F_beta] of returning the passages `sel`, hurdle model (P(any relevant) = a; given any, independent b_i
+    conditioned on at least one); an empty answer scores 1 exactly when nothing is relevant."""
+    k = len(sel)
+    if k == 0:
+        return float(1.0 - a)
+    m = np.zeros(len(b), dtype=bool)
+    m[list(sel)] = True
+    t, r = _pb(b[m]), _pb(b[~m])
+    T, R, bb = np.arange(len(t))[:, None], np.arange(len(r))[None, :], beta * beta
+    return float(a / max(u, 1e-300) * (np.outer(t, r) * ((1 + bb) * T / (bb * (T + R) + k))).sum())
+
+
+def _f_curve(order_b, a: float, u: float, beta: float, cap: int = decide.CAP) -> np.ndarray:
+    """U_beta(k) = E[F_beta(top k)], k = 0..min(cap, n), along a ranking (beta = 1 is decide.utilities)."""
+    n = len(order_b)
+    pre, suf = _prefix_pmfs(order_b), _prefix_pmfs(order_b[::-1])
+    out = np.zeros(min(cap, n) + 1)
+    out[0] = 1.0 - a
+    bb = beta * beta
+    for k in range(1, len(out)):
+        t, r = pre[k], suf[n - k]
+        T, R = np.arange(len(t))[:, None], np.arange(len(r))[None, :]
+        out[k] = a / max(u, 1e-300) * float((np.outer(t, r) * ((1 + bb) * T / (bb * (T + R) + k))).sum())
+    return out
+
+
+def _context(p, S, words, budget: int, order) -> list:
+    """Context for retrieval-augmented generation: repeatedly add the passage with the largest gain in expected
+    distinct relevant passages per word that still fits, while the gain is >= MIN_GAIN; returned in ranking order."""
+    cover, taken, left = np.ones(len(p)), np.zeros(len(p), dtype=bool), float(budget)
+    while True:
+        g = p * cover
+        ok = ~taken & (words <= left) & (g >= MIN_GAIN)
+        if not ok.any():
+            break
+        v = np.where(ok, g / words, -1.0)[order]
+        j = int(order[int(np.argmax(v))])                          # ties: the higher-ranked passage
+        taken[j], left = True, left - words[j]
+        cover *= 1.0 - p[j] * S[:, j]
+    return [int(i) for i in order if taken[i]]
+
+
 def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None,
-           members=None, texts=None, diversity: float = 0.0) -> dict:
+           members=None, texts=None, diversity: float = 0.0, orders: dict | None = None, sim=None) -> dict:
+    """One query's response (module doc): probabilities, every ranking, diversity and every decision model.
+    r: the frozen reranker's scores; r_eff: the chosen ranking's scores (ranker heads: the head's adjusted scores);
+    orders: other rankings' scores by name (e.g. the vote); texts (or a precomputed similarity `sim`): diversity."""
+    ids = np.array([str(x) for x in ids])
     pr = decide.pool_probs(z, set_logit, hurdle, calib["delta_b"], calib["delta_a"])
     p, b, a, u = pr["p"], pr["b"], pr["a"], pr["u"]
-    frozen = decide.ranking(r, ids)
-    order = decide.ranking(r_eff, ids)
+    n = len(ids)
+    D = None
+    S = sim
+    if texts is not None or sim is not None:
+        from rerank.q import diversity as D
+        S = D.similarity(texts) if sim is None else sim
+    lam = float(diversity)
+    if lam > 0 and S is None:
+        raise ValueError("diversity needs the passage texts")
+    base = decide.ranking(r_eff, ids)                               # the chosen ranking
+    order = D.diversify(p, S, base, lam) if lam > 0 else base       # the final ranking: every list decision uses it
+    pos = np.empty(n, dtype=int)
+    pos[order] = np.arange(n)
     U = decide.utilities(b[order], a, u)
     k = int(np.argmax(U))
-    n = len(ids)
     ps = p[order]
     # count distribution: P(C=0) = 1 - a; P(C=c) = a * PB_b(c) / u for c >= 1 (exact for both arms; a = u when independent)
     pmf_b = _prefix_pmfs(b[order])[n]
@@ -472,61 +693,157 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     k_rec = int(np.searchsorted(cum, 0.9 * ec) + 1) if ec > 0 else 0
     good = [kk for kk in range(1, n + 1) if cum[kk - 1] / kk >= 0.8]
     k_prec = max(good) if good else 0
-    t = calib["threshold"]
-    thr_ids = [ids[i] for i in order if p[i] >= t][:decide.CAP]
-    conf_sets = {c: [ids[i] for i in order if p[i] >= lam] for c, lam in calib["conformal_lambda"].items()}
-    rc = calib.get("recall_control_lambda", {})
-    rc_sets = {c: [ids[i] for i in order if p[i] >= lam] for c, lam in rc.items()}
     va = calib.get("venn_abers")
     if va:
         g = np.asarray(va["grid"])
         p0, p1 = np.interp(p, g, va["p0"]), np.interp(p, g, va["p1"])
         pva = p1 / (1 - p0 + p1)
-    sel = calib.get("selective_answer_tau", {})
-    ret = set(order[:k].tolist())
+
+    # ---- rankings: the final one, the chosen one before diversification, the reranker's, by probability, others
+    named = {"final": order, "reranker": decide.ranking(r, ids), "probability": decide.ranking(p, ids)}
+    if lam > 0:
+        named["chosen"] = base
+    for nm, v in (orders or {}).items():
+        named[nm] = decide.ranking(np.asarray(v, dtype=np.float64), ids)
+    lam_d = dord = None
+    if S is not None:
+        lam_d = lam if lam > 0 else LAM_DEFAULT
+        dord = order if lam > 0 else D.diversify(p, S, base, lam_d)
+        named["diversified"] = dord
+    rk = {}
+    for nm, o in named.items():
+        rk[nm] = np.empty(n, dtype=int)
+        rk[nm][o] = np.arange(1, n + 1)
+
+    # ---- decision models: each returns a list in ranking order, with the same calibrated expectations
+    tot = float(p.sum())
+    dec = {}
+
+    def put(name, family, rule, sel, **extra):
+        sel = [int(i) for i in sel]
+        m = len(sel)
+        e = {"family": family, "rule": rule, "k": m, "returned": [str(ids[i]) for i in sel]}
+        ex_ = {"f1": _expected_f(b, sel, a, u), "relevant": float(p[sel].sum()) if m else 0.0,
+               "precision": float(p[sel].mean()) if m else None,
+               "recall": float(p[sel].sum() / tot) if m and tot > 0 else 0.0,
+               "p_hit": float(a / max(u, 1e-300) * (1.0 - np.prod(1.0 - b[sel]))) if m else 0.0}
+        if S is not None:
+            ex_["distinct_relevant"] = float(D.novelty(p, S, np.array(sel, dtype=int))[1].sum()) if m else 0.0
+        e["expected"] = ex_
+        e.update(extra)
+        dec[name] = e
+
+    confidence = float(U[1:].max() - U[0]) if len(U) > 1 else float(-U[0])
+    put("expected_f1", "utility", "the top k of the final ranking with the highest expected F1; k = 0 abstains",
+        order[:k], abstain=k == 0, confidence=confidence)
+    for beta in FBETA:
+        kb = int(np.argmax(_f_curve(b[order], a, u, beta)))
+        put(f"expected_f{beta:g}", "utility", f"the top k with the highest expected F{beta:g} "
+            f"({'precision' if beta < 1 else 'recall'} weighs more); k = 0 abstains", order[:kb], abstain=kb == 0)
+    t = calib["threshold"]
+    put("threshold", "threshold", f"P(relevant) >= {t:.3f}, the threshold with the best mean F1 on calib (at most "
+        f"{decide.CAP})", [i for i in order if p[i] >= t][:decide.CAP])
+    for cfn, cfp in COSTS:
+        tc = cfp / (cfp + cfn)
+        sel = [i for i in order if p[i] >= tc]
+        rest = np.ones(n, dtype=bool)
+        rest[sel] = False
+        put(f"bayes_cost_{cfn}:{cfp}", "cost", f"return a passage iff P(relevant) >= {tc:.2f}: a missed relevant "
+            f"passage costs {cfn}, a wrong one {cfp} (Bayes rule)", sel,
+            expected_cost=float((1 - p[sel]).sum() * cfp + p[rest].sum() * cfn))
+    acc = [i for i in order if p[i] >= 1 - DEFER]
+    dfr = [i for i in order if DEFER < p[i] < 1 - DEFER]
+    rej = p <= DEFER
+    put("three_way", "three-way", f"accept if P(relevant) >= {1 - DEFER:g}, reject if <= {DEFER:g}, otherwise defer "
+        f"to a person (deferring costs {DEFER:g} of an error; Chow's rule)", acc,
+        deferred=[str(ids[i]) for i in dfr], rejected=int(rej.sum()),
+        expected_cost=float((1 - p[acc]).sum() + p[rej].sum() + DEFER * len(dfr)))
+    split = calib.get("calib_split", "calib")
+    for c, lc in calib["conformal_lambda"].items():
+        put(f"conformal_{c}", "guarantee", f"P(relevant) >= {lc:.4f}", [i for i in order if p[i] >= lc],
+            guarantee=f"P(the set holds a relevant passage) >= {c} for queries like {split}")
+    for c, lc in calib.get("recall_control_lambda", {}).items():
+        put(f"recall_controlled_{c}", "guarantee", f"P(relevant) >= {lc:.4f}", [i for i in order if p[i] >= lc],
+            guarantee=f"expected share of relevant passages kept >= {c} for queries like {split}")
+    top = int(order[int(np.argmax(p[order]))])                     # the most probable passage (ties: ranked higher)
+    for c, tau in calib.get("selective_answer_tau", {}).items():
+        ans = bool(p[top] >= tau)
+        put(f"selective_top1_{c}", "guarantee", f"answer with the most probable passage iff its P(relevant) >= {tau:g}",
+            [top] if ans else [], answer=ans,
+            guarantee=f"precision of answered queries >= {c} with probability >= {1 - DELTA:.2f}, queries like {split}")
+    for kk in AT:
+        if kk <= n:
+            put(f"top_{kk}", "budget", f"the first {kk} of the final ranking", order[:kk])
+    for c, kk in k_hit.items():
+        put(f"hit_{c}", "budget", f"the smallest k with P(a relevant passage in the top k) >= {c} x P(any relevant)",
+            order[:kk])
+    put("recall_90", "budget", "the smallest k whose expected recall reaches 90%", order[:k_rec])
+    put("precision_80", "budget", "the largest k keeping 80% expected precision", order[:k_prec])
+    if S is not None:
+        kd = int(np.argmax(decide.utilities(b[dord], a, u)))
+        put("diversified", "diversity", f"the top k with the highest expected F1 along the ranking diversified with "
+            f"lam = {lam_d:g}", dord[:kd], **{"lambda": lam_d})
+        words = np.array([max(1, len(D.TOKEN.findall((x or "").lower()))) for x in texts], dtype=float) \
+            if texts is not None else None
+        for W in CONTEXT_WORDS if words is not None else ():
+            sel = _context(p, S, words, W, order)
+            put(f"context_{W}_words", "diversity", f"the most expected distinct relevant passages within {W} words "
+                f"(greedy gain per word while the gain is >= {MIN_GAIN:g})", sel,
+                words=int(words[sel].sum()) if sel else 0)
+    s90 = dec.get("selective_top1_0.90")
+    if s90 is not None and s90["answer"]:
+        act, why, sel = "single_answer", "the most probable passage passes the 90%-precision test", [top]
+    elif k > 0:
+        act, why, sel = "return_set", f"returning {k} passages has the highest expected F1", order[:k]
+    else:
+        act, why, sel = "abstain", "returning nothing has the highest expected F1", []
+    put("route", "routing", "answer with one passage if it passes the 90%-precision test, else return the "
+        "expected-F1 set, else abstain", sel, action=act, why=why)
+
     div = None
-    if texts is not None:                                          # diversity (rerank.q.diversity)
-        from rerank.q import diversity as D
-        S = D.similarity(texts)
+    red_of = pn_of = dup_of = {}
+    if S is not None:
         red, pn = D.novelty(p, S, order)
         red_of = {int(i): float(x) for i, x in zip(order, red)}
         pn_of = {int(i): float(x) for i, x in zip(order, pn)}
-        div = {"lambda": float(diversity), "ranking_top10": D.list_stats(p, S, order),
-               "returned": D.list_stats(p, S, order[:k], k=max(k, 1)) if k else None,
-               "near_duplicate_threshold": D.DUP}
-        if diversity > 0:
-            dord = D.diversify(p, S, order, float(diversity))
-            div.update(diversified_ranking=[ids[i] for i in dord[:decide.CAP]],
-                       diversified_returned=[ids[i] for i in dord[:k]],
-                       diversified_expected_f1=float(decide.utilities(b[dord], a, u)[k]),   # vs decision.expected_f1
-                       diversified_top10=D.list_stats(p, S, dord),
-                       diversified_returned_stats=D.list_stats(p, S, dord[:k], k=max(k, 1)) if k else None)
-    rank_of = {int(i): j + 1 for j, i in enumerate(order)}
-    frank_of = {int(i): j + 1 for j, i in enumerate(frozen)}
+        dup_of = {}
+        for j, i in enumerate(order):
+            above = order[:j][S[i, order[:j]] > D.DUP]
+            dup_of[int(i)] = str(ids[above[0]]) if len(above) else None
+        div = {"lambda": lam, "near_duplicate_threshold": D.DUP, "top10": D.list_stats(p, S, order),
+               "diversified": {"lambda": lam_d, "top10": D.list_stats(p, S, dord)}}
+        if lam > 0:
+            div["chosen_top10"] = D.list_stats(p, S, base)
+    by = {}
+    for nm, e in dec.items():
+        for x in e["returned"]:
+            by.setdefault(x, []).append(nm)
+    main = set(dec["expected_f1"]["returned"])
     ent = _entropy_bits(p)
     rows = []
     for i in order:
-        row = {"id": str(ids[i]), "rank": rank_of[int(i)], "rank_frozen": frank_of[int(i)], "score_raw": float(r[i]),
-               "p_relevant": float(p[i]), "p_relevant_independent": float(b[i]), "uncertainty_bits": float(ent[i]),
-               "p_first_relevant": first_of[int(i)],
-               "returned": int(i) in ret, "in_threshold_set": float(p[i]) >= t,
-               **{f"in_conformal_{c}": float(p[i]) >= lam for c, lam in calib["conformal_lambda"].items()},
-               **{f"in_recall_controlled_{c}": float(p[i]) >= lam for c, lam in rc.items()}}
+        i = int(i)
+        row = {"id": str(ids[i]), "rank": int(rk["final"][i]), "ranks": {nm: int(v[i]) for nm, v in rk.items()},
+               "score_raw": float(r[i]), "p_relevant": float(p[i]), "p_relevant_independent": float(b[i]),
+               "uncertainty_bits": float(ent[i]), "p_first_relevant": first_of[i], "returned": str(ids[i]) in main,
+               "three_way": "accept" if p[i] >= 1 - DEFER else ("reject" if p[i] <= DEFER else "defer"),
+               "selected_by": by.get(str(ids[i]), [])}
         if members is not None:
             row["p_relevant_ensemble_std"] = float(sd[i])
         if div is not None:
-            row["redundancy"] = red_of[int(i)]                     # max text similarity to a passage ranked above
-            row["p_novel_relevant"] = pn_of[int(i)]
+            row["redundancy"] = red_of[i]                          # max text similarity to a passage ranked above
+            row["p_novel_relevant"] = pn_of[i]                     # relevant and not covered by one ranked above
+            row["near_duplicate_of"] = dup_of[i]                   # the highest-ranked near-duplicate above, if any
         if va:
             row["p_interval_venn_abers"] = [float(p0[i]), float(p1[i])]
             row["p_venn_abers"] = float(pva[i])
         if r_eff is not r:
             row["score_adjusted"] = float(r_eff[i])
         if glog is not None and np.isfinite(glog[i]).all():
-            d, e = 1 / (1 + np.exp(-glog[i, 0])), 1 / (1 + np.exp(-glog[i, 1]))
-            g = [(1 - p[i]) * (1 - d), (1 - p[i]) * d, p[i] * (1 - e), p[i] * e]
-            row["grade_probs"] = [float(x) for x in g]
-            row["expected_grade"] = float(np.dot(g, [0, 1, 2, 3]))
+            d_, e_ = 1 / (1 + np.exp(-glog[i, 0])), 1 / (1 + np.exp(-glog[i, 1]))
+            gp = [(1 - p[i]) * (1 - d_), (1 - p[i]) * d_, p[i] * (1 - e_), p[i] * e_]
+            row["grade_probs"] = [float(x) for x in gp]
+            row["expected_grade"] = float(np.dot(gp, [0, 1, 2, 3]))
         rows.append(row)
     return {
         "query": query, "model": model, "candidates": n,
@@ -544,28 +861,13 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
             **({"ensemble_heads": len(members), "ensemble_disagreement_bits_top10": float(mi[order[:10]].mean())}
                if members is not None else {}),
         },
-        "decision": {"policy": "maximise expected F1 (at most 10 results)", "k": k, "abstain": k == 0,
-                     "returned": [ids[i] for i in order[:k]], "expected_f1": float(U[k]),
-                     "confidence": float(U[1:].max() - U[0]) if len(U) > 1 else float(-U[0])},
-        "alternatives": {
-            "threshold": {"t": t, "returned": thr_ids},
-            **{f"conformal_{c}": {"lambda": calib["conformal_lambda"][c], "returned": s,
-                                  "guarantee": f"P(set holds a relevant passage) >= {c} for queries like {calib.get('calib_split', 'calib')}"}
-               for c, s in conf_sets.items()},
-            **{f"recall_controlled_{c}": {"lambda": rc[c], "returned": st,
-                                           "guarantee": f"expected share of relevant passages kept >= {c}"}
-               for c, st in rc_sets.items()},
-            "recall_90_budget": {"k": k_rec, "returned": [ids[i] for i in order[:k_rec]]},
-            "precision_80_max": {"k": k_prec, "returned": [ids[i] for i in order[:k_prec]]},
-            **{f"answer_top1_precision_{c}": {"tau": tau, "answer": bool(ps[0] >= tau), "passage": ids[order[0]],
-                                               "guarantee": f"precision of answered queries >= {c} with probability >= {1 - DELTA:.2f}"}
-               for c, tau in sel.items()},
-            "top_10": [ids[i] for i in order[:10]],
-        },
+        "rankings": {nm: [str(ids[i]) for i in o[:SHOWN]] for nm, o in named.items()},
         **({"diversity": div} if div is not None else {}),
+        "decision": {"policy": "maximise expected F1 (at most 10 results)", "k": k, "abstain": k == 0,
+                     "returned": [str(ids[i]) for i in order[:k]], "expected_f1": float(U[k]), "confidence": confidence},
+        "decisions": dec,
         "passages": rows,
     }
-
 
 
 # ---------------------------------------------------------------- extension point: any application's own costs

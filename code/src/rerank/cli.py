@@ -323,11 +323,12 @@ def cmd_qdecide(cfg, args):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text("".join(json.dumps(r) + "\n" for r in reports))
     for r in reports:
-        ql, d = r["query_level"], r["decision"]
+        ql, d, ds = r["query_level"], r["decision"], r["decisions"]
         print(f"[{r.get('qid', '-')}] P(any relevant) {ql['p_any_relevant']:.3f}  E[#relevant] {ql['expected_relevant_count']:.2f}  "
               f"E[RR] {ql['expected_reciprocal_rank']:.3f}  decision: " + ("ABSTAIN" if d["abstain"] else f"return {d['k']}")
-              + f" (E[F1] {d['expected_f1']:.3f}, confidence {d['confidence']:+.3f})  conformal-90 size "
-              f"{len(r['alternatives']['conformal_0.90']['returned'])}")
+              + f" (E[F1] {d['expected_f1']:.3f}, confidence {d['confidence']:+.3f})  route: {ds['route']['action']}  "
+              f"conformal-90 size {ds['conformal_0.90']['k'] if 'conformal_0.90' in ds else '-'}  "
+              f"{len(ds)} decision models")
     if not args.out and len(reports) == 1:
         _print(reports[0])
 

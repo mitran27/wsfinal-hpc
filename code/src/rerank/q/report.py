@@ -411,8 +411,6 @@ def diversity_table(cfg, name: str, load, hurdle: bool, icp: dict) -> dict:
     """The diversity parameter lam on TREC DL pools: nDCG@10, near-duplicate-aware nDCG@10 (a relevant passage that
     near-duplicates a higher-ranked relevant one earns nothing), near-duplicate pairs and intra-list similarity in the
     top 10, expected number of distinct relevant passages in the top 10."""
-    from rerank.data import io
-    from rerank.data.extra import collection_path
     from rerank.data.splits import split_spec
     from rerank.q import diversity as D
     res = {}
@@ -421,7 +419,7 @@ def diversity_table(cfg, name: str, load, hurdle: bool, icp: dict) -> dict:
         if ex is None:
             continue
         qrels = split_spec(cfg, s).qrels()
-        texts = io.load_collection(collection_path(cfg, s), {str(x) for x in ex.pid})
+        texts = D.pool_texts(cfg, s, ex.pid)
         rows = defaultdict(lambda: defaultdict(list))
         for i, sl in ex.pools("ord"):
             q = str(ex.qid[i])
