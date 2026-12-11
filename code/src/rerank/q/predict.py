@@ -41,7 +41,12 @@ Every number comes from the same calibrated probabilities, so each part is usabl
                Venn-Abers interval and point estimate (Vovk & Petej 2014), uncertainty (bits), P(first relevant
                passage is this one), ensemble spread, redundancy, P(novel relevant), the near-duplicate it repeats,
                the three-way label and every decision model that returns it
-  settings     the ranking used ("reranker" or "vote"), the diversity lam, whether texts were given
+  summary      what to do next: recommended_action (SERVE_DIRECT_ANSWER / SERVE_LIST / ABSTAIN), overall_confidence
+               (P(the served list holds a relevant passage); when abstaining, P(nothing is relevant)), cutoff_index,
+               score and probability margins top 1 - top 2, candidates not served, layout hints (direct answer, no
+               results, collapse near-duplicates)
+  settings     the ranking used ("reranker" or "vote"), the diversity lam, whether texts were given, model version
+  trace_id     a hash of model, query, candidates and lam, to join a response with later clicks or citations
 Each model folder also scores every decision model on held-out queries (decisions_eval.md / .json: TREC DL fully
 judged subpools and zero-relevant pools, MS MARCO dev with the guarantee checks).
 A bundle may hold several heads (`--model <variant>:ens`, every seed): their logits are averaged, the deep-ensemble recipe
@@ -575,7 +580,10 @@ class LayaRankerQ:
         rep = report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
                      model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity,
                      orders=others)
-        rep["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None}
+        rep["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None,
+                           "model_version": {"heads": self.info.get("heads", []), "backbone": self.info.get("backbone_tag"),
+                                             "calibration": self.calib.get("calib_split", "calib"),
+                                             "temperature": bool(self.calib.get("temperature", {}).get("used"))}}
         return rep
 
 
@@ -700,7 +708,8 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         pva = p1 / (1 - p0 + p1)
 
     # ---- rankings: the final one, the chosen one before diversification, the reranker's, by probability, others
-    named = {"final": order, "reranker": decide.ranking(r, ids), "probability": decide.ranking(p, ids)}
+    named = {"final": order, "input": np.arange(n), "reranker": decide.ranking(r, ids),
+             "probability": decide.ranking(p, ids)}                 # input: the order the candidates came in
     if lam > 0:
         named["chosen"] = base
     for nm, v in (orders or {}).items():
@@ -814,6 +823,40 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
                "diversified": {"lambda": lam_d, "top10": D.list_stats(p, S, dord)}}
         if lam > 0:
             div["chosen_top10"] = D.list_stats(p, S, base)
+    cluster = {}
+    if S is not None:                                              # near-duplicate groups (TF-IDF cosine > DUP), named
+        for i in order:                                            # after their highest-ranked member
+            i = int(i)
+            if i not in cluster:
+                grp, todo = {i}, [i]
+                while todo:
+                    j = todo.pop()
+                    for m in np.flatnonzero(S[j] > D.DUP):
+                        if int(m) not in grp and int(m) not in cluster:
+                            grp.add(int(m)); todo.append(int(m))
+                for m in grp:
+                    cluster[m] = str(ids[i])
+    act = dec["route"]["action"]
+    ret = [int(np.flatnonzero(ids == x)[0]) for x in dec["expected_f1"]["returned"]]
+    dup_ret = sum(1 for j, i in enumerate(ret) if any(cluster.get(i) == cluster.get(m) for m in ret[:j])) if cluster else None
+    summary = {
+        "recommended_action": {"single_answer": "SERVE_DIRECT_ANSWER", "return_set": "SERVE_LIST",
+                               "abstain": "ABSTAIN"}[act],
+        "action_note": {"single_answer": "one passage passes the 90%-precision test",
+                        "return_set": "serve the expected-F1 list",
+                        "abstain": "no passage in this pool is likely relevant: show no result, or retrieve again "
+                                   "(more candidates, a rewritten query)"}[act],
+        "overall_confidence": float(dec["expected_f1"]["expected"]["p_hit"]) if k else float(1 - a),
+        "overall_confidence_meaning": "P(the served list holds a relevant passage)" if k else
+                                      "P(no passage in the pool is relevant), i.e. that abstaining is right",
+        "cutoff_index": k,
+        "score_margin_top1_top2": float(r_eff[order[0]] - r_eff[order[1]]) if n > 1 else None,
+        "p_margin_top1_top2": float(p[order[0]] - p[order[1]]) if n > 1 else None,
+        "candidates_not_served": {"below_cutoff": n - k,
+                                  **({"near_duplicates_among_served": dup_ret} if dup_ret is not None else {})},
+        "layout_hints": [h for h, on in (("direct_answer", act == "single_answer"), ("no_results", act == "abstain"),
+                                         ("collapse_near_duplicates", bool(dup_ret))) if on],
+    }
     by = {}
     for nm, e in dec.items():
         for x in e["returned"]:
@@ -824,6 +867,7 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     for i in order:
         i = int(i)
         row = {"id": str(ids[i]), "rank": int(rk["final"][i]), "ranks": {nm: int(v[i]) for nm, v in rk.items()},
+               "rank_delta": int(rk["input"][i] - rk["final"][i]),     # input position minus final position
                "score_raw": float(r[i]), "p_relevant": float(p[i]), "p_relevant_independent": float(b[i]),
                "uncertainty_bits": float(ent[i]), "p_first_relevant": first_of[i], "returned": str(ids[i]) in main,
                "three_way": "accept" if p[i] >= 1 - DEFER else ("reject" if p[i] <= DEFER else "defer"),
@@ -834,6 +878,7 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
             row["redundancy"] = red_of[i]                          # max text similarity to a passage ranked above
             row["p_novel_relevant"] = pn_of[i]                     # relevant and not covered by one ranked above
             row["near_duplicate_of"] = dup_of[i]                   # the highest-ranked near-duplicate above, if any
+            row["cluster"] = cluster[i]                            # near-duplicate group (its highest-ranked member)
         if va:
             row["p_interval_venn_abers"] = [float(p0[i]), float(p1[i])]
             row["p_venn_abers"] = float(pva[i])
@@ -847,6 +892,8 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         rows.append(row)
     return {
         "query": query, "model": model, "candidates": n,
+        "trace_id": __import__("hashlib").sha1(json.dumps([model, query, ids.tolist(), lam]).encode()).hexdigest()[:16],
+        "summary": summary,
         "query_level": {
             "p_any_relevant": float(a), "p_none_relevant": float(1 - a),
             "expected_relevant_count": ec,
