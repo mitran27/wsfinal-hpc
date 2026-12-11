@@ -149,7 +149,9 @@ def _nan_probe(head: QHead, batch: dict, out: dict, hurdle: bool, teacher: bool)
 
 # ---------------------------------------------------------------- one training run
 def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, seed: int, steps: int,
-        extra: dict | None = None, ref: QHead | None = None, log=print, calib: Cache | None = None) -> dict:
+        extra: dict | None = None, ref: QHead | None = None, log=print, calib: Cache | None = None,
+        select: bool = True) -> dict:
+    """select=False keeps the last step (fixed-length runs compared with a matched continuation)."""
     torch.manual_seed(seed)
     sampler = TrainSampler(train, seed=seed)
     opt = torch.optim.AdamW([p for p in head.parameters() if p.requires_grad], lr=lr, weight_decay=WEIGHT_DECAY)
@@ -213,7 +215,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
             hist.append({"step": step, "loss": float(loss.detach()), **logs, "nonfinite_skipped": skipped, "seldev_brier": sc[0], "seldev_f1": sc[1],
                          **({"seldev_mrr10": sc[2]} if ranker else {})})
             log(json.dumps(hist[-1]))
-            if key(sc) < key(best["key"]):
+            if key(sc) < key(best["key"]) or not select:
                 best = {"key": sc, "state": copy.deepcopy(head.state_dict()), "step": step}
     head.load_state_dict(best["state"])
     return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist,
@@ -397,8 +399,59 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             metas[mode].append(meta)
     report["rlcd_gate"] = _gate(metas["rlcd"], metas["rcont"])
     _dec_distillation(cfg, tag, device, caches, report, extra)
+    _vote_ranking(cfg, tag, device, caches, report)
     write_json(qdir(cfg, tag) / "extensions.json", report)
     return report
+
+
+def _vote_targets(cfg: Config, pids: list) -> dict | None:
+    """The screened rerankers' vote on every training row: mean of their calib-standardised scores (from the
+    reranker-teacher files, rr-<tag>/<split>.npz, p = sigmoid of the standardised score). None with fewer than 2."""
+    from rerank.q import teachers as T
+    zs, used, ref = [], [], np.asarray(pids)
+    for t in T.RR_POOL:
+        f = cfg.work / "teachers" / f"{T.RR}{t}" / f"{TRAIN}.npz"
+        if not f.exists():
+            continue
+        d = np.load(f)
+        if not np.array_equal(d["pid"], ref):
+            print(f"vote: {t} rows differ from the {TRAIN} cache, left out", flush=True)
+            continue
+        zs.append(T._logit(d["p_rel"]))
+        used.append(t)
+    return {"t_vote": np.mean(zs, 0).astype(np.float32), "voters": used} if len(zs) >= 2 else None
+
+
+def _vote_ranking(cfg: Config, tag: str, device, caches: dict, report: dict) -> None:
+    """Ranking learnt from the labels and from the rerankers' vote: each labels-attn_rank_rcr seed continues with the
+    vote as a listwise teacher (vote_rank) against the same steps without it (cont_rank). Both keep their last step
+    (fixed length, no selection), so the comparison isolates the teacher."""
+    tr = caches["qtrain"]
+    vt = _vote_targets(cfg, tr.pids)
+    report["voters"] = vt["voters"] if vt else []
+    metas = {"vote_rank": [], "cont_rank": []}
+    for seed in SEEDS if vt else ():
+        mt0 = f"labels-attn_rank_rcr-s{seed}"
+        if not (qdir(cfg, tag) / mt0 / "head.pt").exists():
+            continue
+        for mode in ("vote_rank", "cont_rank"):
+            mt, want = f"{mode}-s{seed}", (vt["voters"] if mode == "vote_rank" else [])
+            done = _finished(cfg, tag, mt, caches)
+            if done is not None and done.get("voters", []) == want:
+                metas[mode].append(done)
+                continue
+            head, m0 = _load_head(cfg, tag, mt0, tr, device)
+            res = run(head, tr, caches["seldev"], device, "labels", m0["lr"], seed, STEPS["distill"],
+                      {"t_vote": vt["t_vote"]} if mode == "vote_rank" else None, calib=caches["calib"], select=False,
+                      log=lambda s, mt=mt: print(f"[{tag} {mt}] {s}", flush=True))
+            meta = {"backbone": tag, "model": mt, "variant": m0["variant"], "hurdle": m0["hurdle"], "seed": seed,
+                    "lr": m0["lr"], "stage": mode, "start": mt0, "voters": want, "selection": "last step",
+                    **{k: res[k] for k in ("seldev_brier", "seldev_f1", "seldev_mrr10", "best_step", "nonfinite_steps")
+                       if k in res}}
+            export_all(cfg, tag, mt, head, caches, device, meta)
+            metas[mode].append(meta)
+    if metas["vote_rank"] and metas["cont_rank"]:
+        report["vote_rank"] = {m: float(np.mean([x.get("seldev_mrr10", np.nan) for x in metas[m]])) for m in metas}
 
 
 FINAL = "attn_indep_dec_xl"     # the final architecture's head (stacked backbones): taught by Laya too, folders <mode>-xl-s*

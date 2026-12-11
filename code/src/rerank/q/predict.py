@@ -31,6 +31,12 @@ recall budgets, guaranteed-coverage sets), whether or not the head beats a globa
 A bundle may hold several heads (`--model <variant>:ens`, every seed): their logits are averaged, the deep-ensemble recipe
 that stays best calibrated under dataset shift (Ovadia et al. 2019). A head trained on a stack of two rerankers
 (rerank.q.stack) gets a folder whose model.json names both; live scoring then runs both rerankers.
+
+Two parameters of predict():
+  ranking    "reranker" (the frozen reranker's order) or, for a stacked folder, "vote" (equal-weight vote of its two
+             rerankers, calib-standardised); the default is the one with the better seldev MRR@10 (model.json)
+  diversity  lam in [0, 1]: with passage texts the report adds redundancy, P(novel relevant), the expected number of
+             distinct relevant passages and, for lam > 0, a diversified ranking and return set (rerank.q.diversity)
 """
 
 from __future__ import annotations
@@ -217,6 +223,31 @@ def _halves(ex: decide.Export) -> tuple[decide.Export, decide.Export]:
             _subset(ex, [i for i, q in enumerate(ex.qid) if q in second]))
 
 
+def _stack_ranking_choice(cfg, tag: str, bb: dict) -> dict:
+    """seldev MRR@10 of the stack's reranker order and of its two-part vote; the better one is the default ranking."""
+    from rerank.data import io
+    d = cfg.work / "features" / tag / "seldev"
+    if not (d / "meta.json").exists():
+        return {"default": "reranker"}
+    r = np.load(d / "scores.npy").astype(np.float64)
+    zb = np.load(d / "vectors.npy", mmap_mode="r")[:, -1].astype(np.float64)
+    vote = (r - bb["a_mean"]) / bb["a_std"] + zb
+    mrr = {"reranker": [], "vote": []}
+    i = 0
+    for q, cands in io.read_candidates(d / "pairs.tsv").items():
+        n = len(cands)
+        g = np.array([c.grade for c in cands])
+        ids = np.array([c.pid for c in cands])
+        for mode, sc in (("reranker", r[i:i + n]), ("vote", vote[i:i + n])):
+            top = decide.ranking(sc, ids)[:10]
+            hit = np.flatnonzero(g[top] >= 1)
+            mrr[mode].append(1.0 / (hit[0] + 1) if len(hit) else 0.0)
+        i += n
+    m = {k: float(np.mean(v)) for k, v in mrr.items()}
+    return {"default": max(m, key=lambda k: (m[k], k == "reranker")), "seldev_mrr10": m,
+            "note": "vote = calib-standardised score of the first reranker + that of the second (equal weights)"}
+
+
 def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "calib",
                  calib_queries: int | None = None) -> dict:
     """Write a model folder for one trained head. cfg.backbone must be the reranker the head was trained on.
@@ -226,10 +257,13 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
     names = _pick(qdir, model)
     tag = qdir.name.split("+")[0]
     pa = stack.parts(cfg, tag)
+    ranking = {"default": "reranker"}
     if pa:                                                       # stacked backbone: both rerankers run live
         st = json.loads((cfg.work / "features" / tag / "stack.json").read_text())
+        ra = np.load(cfg.work / "features" / pa[0] / "calib" / "scores.npy").astype(np.float64)
         bb = {"stack": tag, "part_tags": list(pa), "parts": [asdict(_backbone(cfg, t)) for t in pa],
-              "z_mean": st["z_mean"], "z_std": st["z_std"]}
+              "z_mean": st["z_mean"], "z_std": st["z_std"], "a_mean": float(ra.mean()), "a_std": float(ra.std()) or 1.0}
+        ranking = _stack_ranking_choice(cfg, tag, bb)
     else:
         bb = asdict(_backbone(cfg, tag))
     meta = json.loads((qdir / names[0] / "meta.json").read_text())
@@ -293,7 +327,7 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
     head = dict(meta, ensemble=names) if len(names) > 1 else meta
     (dest / "model.json").write_text(json.dumps({"backbone": bb, "backbone_tag": tag, "head": head, "heads": names,
                                                  "source": f"{qdir.name}/{model if len(names) > 1 else names[0]}",
-                                                 "window": WINDOW, "init": init}, indent=2))
+                                                 "window": WINDOW, "init": init, "ranking": ranking}, indent=2))
     (dest / "calibration.json").write_text(json.dumps(calib, indent=1))
     return {"bundle": str(dest), "model": f"{qdir.name}/{model}", "heads": names,
             **{k: v for k, v in calib.items() if k not in ("venn_abers", "note")}}
@@ -325,6 +359,7 @@ class LayaRankerQ:
         self.bbs = [BackboneConfig(**x) for x in b["parts"]] if self.stack else [BackboneConfig(**b)]
         self.bb = self.bbs[0]
         self.batch_size = min(x.batch_size for x in self.bbs)
+        self.ranking = self.info.get("ranking", {}).get("default", "reranker")
         self._encoder = encoder
 
     @classmethod
@@ -357,12 +392,16 @@ class LayaRankerQ:
             R[idx] = r.numpy()
         return H, R
 
-    def predict(self, query: str, passages: list[str], ids: list[str] | None = None, features=None) -> dict:
+    def predict(self, query: str, passages: list[str], ids: list[str] | None = None, features=None,
+                ranking: str | None = None, diversity: float = 0.0) -> dict:
+        """passages may be given with features (cached scoring) to get the diversity outputs."""
         ids = [str(i) for i in (ids if ids is not None else range(len(passages)))]
         H, R = features if features is not None else self.score(query, passages)
-        return self.decide(H, R, ids, query=query)
+        return self.decide(H, R, ids, query=query, ranking=ranking, diversity=diversity,
+                           texts=list(passages) if len(passages) == len(ids) else None)
 
-    def decide(self, H: np.ndarray, R: np.ndarray, ids: list[str], query: str | None = None) -> dict:
+    def decide(self, H: np.ndarray, R: np.ndarray, ids: list[str], query: str | None = None, ranking: str | None = None,
+               diversity: float = 0.0, texts: list[str] | None = None) -> dict:
         """Head + calibration + every decision, from reranker features of one pool."""
         from rerank.q import train as T
         from rerank.q.store import Cache, Pool
@@ -380,8 +419,17 @@ class LayaRankerQ:
                                      self.calib["delta_b"], self.calib["delta_a"])["p"] for o in outs] if len(outs) > 1 else None
         r_eff = np.mean([o["r_eff"][0] for o in outs], 0) if outs[0].get("r_eff") else c.r
         glog = np.mean([o["glog"][0] for o in outs], 0) if all(o.get("glog") for o in outs) else None
-        return report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
-                      model=self.info["source"], query=query, members=members)
+        mode = ranking or self.ranking
+        if mode == "vote":                                   # equal-weight vote of the two stacked rerankers
+            if not self.stack:
+                raise ValueError("ranking='vote' needs a stacked model folder (two rerankers)")
+            r_eff = (c.r.astype(np.float64) - self.stack["a_mean"]) / self.stack["a_std"] + c.vec[:, -1].astype(np.float64)
+        elif mode != "reranker":
+            raise ValueError(f"ranking must be 'reranker' or 'vote', not {mode!r}")
+        rep = report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
+                     model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity)
+        rep["ranking_mode"] = mode
+        return rep
 
 
 # ---------------------------------------------------------------- the decision report
@@ -391,7 +439,7 @@ def _entropy_bits(p):
 
 
 def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None,
-           members=None) -> dict:
+           members=None, texts=None, diversity: float = 0.0) -> dict:
     pr = decide.pool_probs(z, set_logit, hurdle, calib["delta_b"], calib["delta_a"])
     p, b, a, u = pr["p"], pr["b"], pr["a"], pr["u"]
     frozen = decide.ranking(r, ids)
@@ -436,6 +484,23 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         pva = p1 / (1 - p0 + p1)
     sel = calib.get("selective_answer_tau", {})
     ret = set(order[:k].tolist())
+    div = None
+    if texts is not None:                                          # diversity (rerank.q.diversity)
+        from rerank.q import diversity as D
+        S = D.similarity(texts)
+        red, pn = D.novelty(p, S, order)
+        red_of = {int(i): float(x) for i, x in zip(order, red)}
+        pn_of = {int(i): float(x) for i, x in zip(order, pn)}
+        div = {"lambda": float(diversity), "ranking_top10": D.list_stats(p, S, order),
+               "returned": D.list_stats(p, S, order[:k], k=max(k, 1)) if k else None,
+               "near_duplicate_threshold": D.DUP}
+        if diversity > 0:
+            dord = D.diversify(p, S, order, float(diversity))
+            div.update(diversified_ranking=[ids[i] for i in dord[:decide.CAP]],
+                       diversified_returned=[ids[i] for i in dord[:k]],
+                       diversified_expected_f1=float(decide.utilities(b[dord], a, u)[k]),   # vs decision.expected_f1
+                       diversified_top10=D.list_stats(p, S, dord),
+                       diversified_returned_stats=D.list_stats(p, S, dord[:k], k=max(k, 1)) if k else None)
     rank_of = {int(i): j + 1 for j, i in enumerate(order)}
     frank_of = {int(i): j + 1 for j, i in enumerate(frozen)}
     ent = _entropy_bits(p)
@@ -449,6 +514,9 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
                **{f"in_recall_controlled_{c}": float(p[i]) >= lam for c, lam in rc.items()}}
         if members is not None:
             row["p_relevant_ensemble_std"] = float(sd[i])
+        if div is not None:
+            row["redundancy"] = red_of[int(i)]                     # max text similarity to a passage ranked above
+            row["p_novel_relevant"] = pn_of[int(i)]
         if va:
             row["p_interval_venn_abers"] = [float(p0[i]), float(p1[i])]
             row["p_venn_abers"] = float(pva[i])
@@ -494,6 +562,7 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
                for c, tau in sel.items()},
             "top_10": [ids[i] for i in order[:10]],
         },
+        **({"diversity": div} if div is not None else {}),
         "passages": rows,
     }
 

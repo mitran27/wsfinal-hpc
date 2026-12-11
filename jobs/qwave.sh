@@ -8,6 +8,10 @@
 #                          relevant, where to cut -- never relevance or order, to attn_hurdle and to the decision head;
 #                          the other five screened rerankers teach the same behaviour as a second, separate arm; each
 #                          against a matched continuation; the rerankers stay the backbones)
+#                         (ext also learns ranking from the labels + the six screened rerankers' vote: each
+#                          labels-attn_rank_rcr seed continues with the vote as a listwise teacher (vote_rank) vs a
+#                          matched continuation (cont_rank); report: tests R1-R4, first-stage pool table, diversity
+#                          parameter table on TREC DL)
 #                         qcache <b> extra  ->  apply <b> (after ext)
 #   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (10 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   stacked backbone (ettin400 + qwen4b features, ettin400's ranking):  heads stack  ->  ext stack;
@@ -15,10 +19,12 @@
 #                         stacked features -> candidate-aware set head (width 512, 2 blocks, [SET] token, no positions)
 #                         trained on labels + expected-F1 cut loss -> Laya teaches decision behaviour -> 5-seed ensemble
 #                         -> shift (+ temperature if it wins on seldev) -> decision layer; model folder
-#                         out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens; report tests F1-F4, A14
+#                         out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens; report tests F1-F4, A14;
+#                         the folder ranks by Ettin's order or the two rerankers' vote (default: better seldev MRR@10)
+#                         and takes a diversity parameter (qdecide --diversity lam, --ranking reranker|vote)
 #   every report job also writes usable model folders (out/<job>/bundles; download: bash jobs/pack.sh bundles)
-#   budget: ~70 A100 h in all (retrain ~3 h and ext ~2.5 h per backbone sample; caching bgem3/gtemb ~3 h; teach ~5 h;
-#           stack ~8 h)
+#   budget: ~80 A100 h in all (retrain ~3 h and ext ~3.3 h per backbone sample; caching bgem3/gtemb ~3 h; teach ~5 h;
+#           stack ~9 h)
 #   Laya teacher scores on qtrain/calib/seldev (and qtrain58) already exist from the qt-laya* jobs
 #   teachers on the transfer pools:      teach extra (Laya, Laya Typed)
 source "$(dirname "$0")/env.sh"

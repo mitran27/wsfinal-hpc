@@ -293,7 +293,8 @@ def cmd_qdecide(cfg, args):
     reports = []
     if args.query is not None:
         ps = io.load_collection(args.passages)
-        reports.append(m.predict(args.query, list(ps.values()), list(ps.keys())))
+        reports.append(m.predict(args.query, list(ps.values()), list(ps.keys()), ranking=args.ranking,
+                                 diversity=args.diversity))
     else:
         from rerank.data.extra import collection_path
         from rerank.data.splits import split_spec
@@ -305,17 +306,17 @@ def cmd_qdecide(cfg, args):
             from rerank.q.store import Cache
             tag = m.info["backbone_tag"]
             feat = Cache(cfg.work / "features" / tag / args.split)
-        else:
-            passages = io.load_collection(collection_path(cfg, args.split), {c.pid for q in qids for c in cands[q]})
+        passages = io.load_collection(collection_path(cfg, args.split), {c.pid for q in qids for c in cands[q]})
         for q in qids:
             ids = [c.pid for c in cands[q]]
             if feat is not None:
                 rows = feat.by_qid[q]
                 if [feat.pids[i] for i in rows] != ids:
                     raise ValueError(f"cached rows of {q} do not match the candidate file")
-                rep = m.predict(queries[q], [], ids, features=(feat.vec[rows], feat.r[rows]))
+                rep = m.predict(queries[q], [passages.get(i, "") for i in ids], ids, features=(feat.vec[rows], feat.r[rows]),
+                                ranking=args.ranking, diversity=args.diversity)
             else:
-                rep = m.predict(queries[q], [passages[i] for i in ids], ids)
+                rep = m.predict(queries[q], [passages[i] for i in ids], ids, ranking=args.ranking, diversity=args.diversity)
             rep["qid"] = q
             reports.append(rep)
     if args.out:
@@ -445,6 +446,8 @@ def main(argv=None) -> None:
     s.add_argument("bundle", type=Path); s.add_argument("--query"); s.add_argument("--passages", type=Path)
     s.add_argument("--split", default="dl19"); s.add_argument("--limit", type=int, default=3)
     s.add_argument("--cached", action="store_true", help="use cached reranker features of --split")
+    s.add_argument("--ranking", choices=("reranker", "vote"), help="default: the model folder's (better seldev MRR@10)")
+    s.add_argument("--diversity", type=float, default=0.0, help="lam in [0, 1]: 0 keeps the ranking, 1 = most diverse")
     s.add_argument("--device", default="cpu"); s.add_argument("--out", type=Path); s.set_defaults(fn=cmd_qdecide)
     s = sub.add_parser("xbundle", help="build the transfer and dense/hybrid pool splits into one folder for upload")
     s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_xbundle)

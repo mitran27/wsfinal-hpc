@@ -291,17 +291,161 @@ def _rank_scores(ex: decide.Export, qrels: dict, sparse: bool) -> dict:
 
 
 def ranking_table(cfg, root: Path, ms: dict) -> dict:
-    """Each candidate-aware ranker arm (seed-averaged per query) vs the frozen reranker's order: {variant: {split: ...}}."""
+    """Each candidate-aware ranker arm (seed-averaged per query) vs the frozen reranker's order: {arm: {split: ...}};
+    arms: the labels-only rankers and the vote-taught ranker with its matched continuation."""
     from rerank.q.head import RANKERS
     base = next((m for m, meta in sorted(ms.items()) if meta.get("variant") not in RANKERS), None)
     out = {}
     for v in RANKERS:
-        rankers = sorted(m for m, meta in ms.items() if meta.get("variant") == v and meta.get("stage") == "labels")
-        if rankers and base is not None:
-            t = _ranking_arm(cfg, root, rankers, base)
-            if t:
-                out[v] = t
+        for st in ("labels", "vote_rank", "cont_rank"):
+            rankers = sorted(m for m, meta in ms.items() if meta.get("variant") == v and meta.get("stage") == st)
+            if rankers and base is not None:
+                t = _ranking_arm(cfg, root, rankers, base)
+                if t:
+                    out[v if st == "labels" else f"{v} {st}"] = t
     return out
+
+
+def _vote(cfg, split: str, tags, ex: decide.Export):
+    """Equal-weight vote of rerankers on an export's rows: the mean of their calib-standardised scores (None if one is
+    not cached on this split)."""
+    from rerank.data import io
+    zs = []
+    for t in tags:
+        d = cfg.work / "features" / t
+        if not (d / split / "meta.json").exists() or not (d / "calib" / "scores.npy").exists():
+            return None
+        rc = np.load(d / "calib" / "scores.npy").astype(np.float64)
+        sc = np.load(d / split / "scores.npy").astype(np.float64)
+        pos = {}
+        for q, cands in io.read_candidates(d / split / "pairs.tsv").items():
+            for c in cands:
+                pos[(q, c.pid)] = len(pos)
+        rows = [pos.get((str(ex.qid[i]), str(pid))) for i, sl in ex.pools() for pid in ex.pid[sl]]
+        if any(r is None for r in rows):
+            return None
+        zs.append((sc[rows] - rc.mean()) / (rc.std() or 1.0))
+    return np.mean(zs, 0)
+
+
+def ranking_votes(cfg, root: Path, tag: str, base: str, ms: dict) -> dict:
+    """Per-query ranking quality on seldev / dev (MRR@10) and DL19 / DL20 (nDCG@10) of: the frozen reranker's order,
+    the six screened rerankers' vote, the stack's two-part vote, and the vote-taught ranker and its continuation
+    (seed-averaged). Returns {arm: {split: {qid: value}}}."""
+    from rerank.data.splits import split_spec
+    from rerank.q import stack
+    from rerank.q.teachers import RR_POOL
+    groups = {"vote of the six rerankers": RR_POOL}
+    pa = stack.parts(cfg, tag)
+    if pa:
+        groups["vote of the two stacked rerankers"] = pa
+    heads = {st: sorted(m for m, meta in ms.items() if meta.get("stage") == st) for st in ("vote_rank", "cont_rank")}
+    out = defaultdict(dict)
+    for s in ("seldev", "dev", "dl19", "dl20"):
+        f = root / base / f"{s}.npz"
+        if not f.exists():
+            continue
+        qrels, sparse = split_spec(cfg, s).qrels(), s in ("seldev", "dev")
+        ex = decide.Export.load(f)
+        out["reranker order"][s] = _rank_scores(ex, qrels, sparse)
+        for g, tags in groups.items():
+            v = _vote(cfg, s, tags, ex)
+            if v is not None:
+                out[g][s] = _rank_scores(decide.Export(ex.meta, ex.qid, ex.kind, ex.offs, ex.pid, v, ex.z, ex.grade,
+                                                       ex.set_logit, None), qrels, sparse)
+        for st, mm in heads.items():
+            per = [_rank_scores(decide.Export.load(root / m / f"{s}.npz"), qrels, sparse) for m in mm
+                   if (root / m / f"{s}.npz").exists()]
+            if per:
+                qs = set(per[0]).intersection(*per[1:])
+                out[f"vote-taught ranker ({st})" if st == "vote_rank" else "its continuation (cont_rank)"][s] = \
+                    {q: float(np.mean([p_[q] for p_ in per])) for q in qs}
+    return dict(out)
+
+
+def ranking_tests(votes: dict) -> dict:
+    """Paired tests on DL19+DL20 pooled nDCG@10 and on dev MRR@10."""
+    pairs = {"R1_vote6_vs_reranker": ("vote of the six rerankers", "reranker order"),
+             "R2_vote2_vs_reranker": ("vote of the two stacked rerankers", "reranker order"),
+             "R3_vote_taught_ranker_vs_reranker": ("vote-taught ranker (vote_rank)", "reranker order"),
+             "R4_vote_taught_vs_continuation": ("vote-taught ranker (vote_rank)", "its continuation (cont_rank)")}
+    out = {}
+    for name, (a, b) in pairs.items():
+        if a not in votes or b not in votes:
+            continue
+        for tag_, splits in (("dl", ("dl19", "dl20")), ("dev", ("dev",))):
+            d = [votes[a][s][q] - votes[b][s][q] for s in splits if s in votes[a] and s in votes[b]
+                 for q in votes[a][s] if q in votes[b][s]]
+            if d:
+                out[f"{name}_{tag_}"] = paired(np.array(d)) | {"a": a, "b": b,
+                                                              "metric": "nDCG@10" if tag_ == "dl" else "MRR@10"}
+    return out
+
+
+def pool_table(cfg, root: Path, base: str) -> dict:
+    """The frozen reranker's ranking quality on BM25, dense and hybrid first-stage pools, on the queries all of a
+    split's pools share."""
+    from rerank.data.splits import split_spec
+    out = {}
+    for b in ("dev", "dl19", "dl20"):
+        per = {}
+        for kind in ("", "-dense", "-hybrid"):
+            s = b + kind
+            f = root / base / f"{s}.npz"
+            if not f.exists():
+                continue
+            try:
+                qrels = split_spec(cfg, s).qrels()
+            except Exception:
+                continue
+            per[s] = _rank_scores(decide.Export.load(f), qrels, b == "dev")
+        common = set.intersection(*(set(v) for v in per.values())) if per else set()
+        for s, v in per.items():
+            if len(per) > 1 and common:
+                out[s] = {"metric": "MRR@10" if b == "dev" else "nDCG@10",
+                          "value": float(np.mean([v[q] for q in common])), "queries": len(common)}
+    return out
+
+
+def diversity_table(cfg, name: str, load, hurdle: bool, icp: dict) -> dict:
+    """The diversity parameter lam on TREC DL pools: nDCG@10, near-duplicate-aware nDCG@10 (a relevant passage that
+    near-duplicates a higher-ranked relevant one earns nothing), near-duplicate pairs and intra-list similarity in the
+    top 10, expected number of distinct relevant passages in the top 10."""
+    from rerank.data import io
+    from rerank.data.extra import collection_path
+    from rerank.data.splits import split_spec
+    from rerank.q import diversity as D
+    res = {}
+    for s in ("dl19", "dl20"):
+        ex = load(s)
+        if ex is None:
+            continue
+        qrels = split_spec(cfg, s).qrels()
+        texts = io.load_collection(collection_path(cfg, s), {str(x) for x in ex.pid})
+        rows = defaultdict(lambda: defaultdict(list))
+        for i, sl in ex.pools("ord"):
+            q = str(ex.qid[i])
+            rel = qrels.get(q, {})
+            ideal = sorted((x for x in rel.values() if x > 0), reverse=True)[:10]
+            idcg = sum(x / np.log2(k + 2) for k, x in enumerate(ideal))
+            if idcg <= 0:
+                continue
+            p = decide.pool_probs(ex.z[sl], float(ex.set_logit[i]), hurdle, icp["delta_b"], icp["delta_a"])["p"]
+            pids = [str(x) for x in ex.pid[sl]]
+            S = D.similarity([texts.get(x, "") for x in pids])
+            gains = np.array([rel.get(x, 0) for x in pids], float)
+            base = decide.ranking(ex.r[sl], ex.pid[sl])
+            disc = 1 / np.log2(np.arange(2, 12))
+            for lam in D.LAMBDAS:
+                o = D.diversify(p, S, base, lam)
+                st = D.list_stats(p, S, o)
+                rows[lam]["ndcg@10"].append(float(gains[o[:10]] @ disc[:len(o[:10])] / idcg))
+                rows[lam]["dedup_ndcg@10"].append(float(D.dedup_gains(gains, S, o[:10]) @ disc[:len(o[:10])] / idcg))
+                for k_ in ("near_duplicate_pairs", "intra_list_similarity", "expected_distinct_relevant"):
+                    rows[lam][k_].append(st[k_])
+        res[s] = {str(lam): {k_: float(np.mean(v)) for k_, v in r.items()} | {"queries": len(r["ndcg@10"])}
+                  for lam, r in rows.items()}
+    return {"model": name, "splits": res}
 
 
 def _ranking_arm(cfg, root: Path, rankers: list, base: str) -> dict:
@@ -418,6 +562,7 @@ def build(cfg, tag: str) -> dict:
                     return decide.Export.load(f) if f.exists() else None
                 run_model(name, p_load, meta["hurdle"])
     ens = {}                                                  # deep ensembles: every labels seed of an arm, logits averaged
+    div_load, div_hurdle = {}, {}
     for v in ENSEMBLE:
         mm = sorted(m for m, meta in ms.items() if meta.get("stage") == "labels" and meta["variant"] == v)
         if len(mm) > 1:
@@ -426,6 +571,7 @@ def build(cfg, tag: str) -> dict:
                 return None if any(e is None for e in exs) else decide.average_exports(exs)
             ens[v] = f"ens{len(mm)}-{v}"
             run_model(ens[v], ens_load, ms[mm[0]]["hurdle"])
+            div_load[ens[v]], div_hurdle[ens[v]] = ens_load, ms[mm[0]]["hurdle"]
     fm = sorted(m for m, meta in ms.items() if meta.get("stage") == "distill_dec" and meta["variant"] == FINAL)
     if len(fm) > 1:                                           # the final architecture, deployed as a seed ensemble
         def fin_load(s, fm=fm):
@@ -433,6 +579,7 @@ def build(cfg, tag: str) -> dict:
             return None if any(e is None for e in exs) else decide.average_exports(exs)
         ens["final"] = f"ens{len(fm)}-final"
         run_model(ens["final"], fin_load, False)
+        div_load[ens["final"]], div_hurdle[ens["final"]] = fin_load, False
     groups["base:raw+platt"] = ["raw+platt"]
 
     # ---- primary tests (seed-averaged per query)
@@ -496,6 +643,20 @@ def build(cfg, tag: str) -> dict:
     res["tests"] = tests
     res["extensions"] = _extensions(res, ms)
     res["ranking"] = ranking_table(cfg, root, ms)
+    from rerank.q.head import RANKERS
+    base = next((m for m, meta in sorted(ms.items()) if meta.get("variant") not in RANKERS and meta.get("stage") == "labels"), None)
+    if base is not None:
+        votes = ranking_votes(cfg, root, tag, base, ms)
+        res["ranking_votes"] = {a: {s_: {"mean": float(np.mean(list(v.values()))), "queries": len(v)} for s_, v in d.items()}
+                                for a, d in votes.items()}
+        res["ranking_tests"] = ranking_tests(votes)
+        res["pools"] = pool_table(cfg, root, base)
+    dv = ens.get("final") or ens.get("attn_indep_dec")
+    if dv and dv in res["models"]:
+        try:
+            res["diversity"] = diversity_table(cfg, dv, div_load[dv], div_hurdle[dv], res["models"][dv]["intercepts"])
+        except (FileNotFoundError, KeyError, OSError) as e:          # collection text not on this machine
+            print(f"diversity table skipped: {e}")
     (out_dir / "results.json").write_text(json.dumps(res, indent=2))
     md = tables_md(res, ms)
     for v, tab in res["ranking"].items():
@@ -506,12 +667,49 @@ def build(cfg, tag: str) -> dict:
                + "\n".join(f"| {s} | {r['metric']} | {r['raw']:.4f} | {r['ranker']:.4f} | {r['mean']:+.4f} | "
                            f"[{r['ci_low']:+.4f}, {r['ci_high']:+.4f}] | {r['p']:.3f} | {r['n']} |"
                            for s, r in tab.items()) + "\n")
+    md += _ranking_md(res)
     (out_dir / "tables.md").write_text(md)
     try:
         figures(res, per_query, ms, out_dir / "figs")
     except ImportError as e:                                  # tables and results.json are already written
         print(f"figures skipped: {e}")
     return res
+
+
+def _ranking_md(res: dict) -> str:
+    from rerank.q.train import STEPS
+    L = []
+    if res.get("ranking_votes"):
+        sp = ("seldev", "dev", "dl19", "dl20")
+        L += ["", "## Ranking: the reranker's order vs voting and learnt rankers", "",
+              "MRR@10 on the sparse MS MARCO splits (seldev = selection, dev = test), nDCG@10 on TREC DL. Vote = mean of "
+              "calib-standardised scores, equal weights; the vote-taught ranker continues labels-attn_rank_rcr with the "
+              "six rerankers' vote as a listwise teacher next to the labels (fixed " f"{STEPS['distill']} steps, matched continuation).", "",
+              "| Ranking | " + " | ".join(sp) + " |", "|---|" + "---|" * len(sp)]
+        for a, d in res["ranking_votes"].items():
+            L.append(f"| {a} | " + " | ".join(_f(d[s_]["mean"]) if s_ in d else "—" for s_ in sp) + " |")
+    if res.get("ranking_tests"):
+        L += ["", "| Test (a − b) | metric | mean | 95% CI | p | queries |", "|---|---|---|---|---|---|"]
+        for k, t in res["ranking_tests"].items():
+            L.append(f"| {k}: {t['a']} vs {t['b']} | {t['metric']} | {_f(t['mean'],4)} | [{_f(t['ci_low'],4)}, "
+                     f"{_f(t['ci_high'],4)}] | {_f(t['p'],3)} | {t['n']} |")
+    if res.get("pools"):
+        L += ["", "## First-stage pools: the frozen reranker on BM25, dense and hybrid candidates (same queries)", "",
+              "| Pool | metric | value | queries |", "|---|---|---|---|"]
+        L += [f"| {s_} | {r['metric']} | {_f(r['value'])} | {r['queries']} |" for s_, r in res["pools"].items()]
+    dv = res.get("diversity")
+    if dv and dv.get("splits"):
+        L += ["", f"## Diversity parameter λ (model {dv['model']}; TREC DL, top 10)", "",
+              "λ = 0 keeps the ranking; λ = 1 greedily maximises the expected number of distinct relevant passages "
+              "(TF-IDF near-duplicates, cosine > 0.8). Dedup nDCG gives no gain to a relevant near-duplicate of a "
+              "higher-ranked relevant passage.", "",
+              "| Split | λ | nDCG@10 | dedup nDCG@10 | near-duplicate pairs | intra-list similarity | E[distinct relevant] |",
+              "|---|---|---|---|---|---|---|"]
+        for s_, rows in dv["splits"].items():
+            for lam, r in rows.items():
+                L.append(f"| {s_} | {lam} | {_f(r['ndcg@10'])} | {_f(r['dedup_ndcg@10'])} | {_f(r['near_duplicate_pairs'],2)} | "
+                         f"{_f(r['intra_list_similarity'],3)} | {_f(r['expected_distinct_relevant'],2)} |")
+    return "\n".join(L) + ("\n" if L else "")
 
 
 def _judged_only(ex: decide.Export, thr: int) -> decide.Export:

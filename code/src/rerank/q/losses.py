@@ -16,6 +16,10 @@ the student's own ranking (behaviour_loss):
     W_COUNT  x (log(1 + sum p_i) - log(1 + sum q_i))^2                                        how many are relevant
     W_CUT    x KL(pi_T || pi_S), pi = softmax over k = 0..n of EF1(k) / DEC_TAU               where to cut (k = 0: abstain)
 The same objective serves the other rerankers as teachers (distill_rr).
+Ranking teacher (ranker heads only, batch["t_vote"]): the screened rerankers' vote (mean of their calib-standardised
+scores) as a listwise target, W_VOTE x KL(softmax(vote / VOTE_T) || softmax(r'_i / std r)) per pool, next to the label
+listwise loss: the ranking is learnt from the labels and from the rerankers' consensus (ensemble-teacher
+distillation, Hofstaetter et al. 2020).
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ W_PASS, W_SET, W_NLL, W_RPS = 1.0, 0.5, 0.25, 0.25
 W_RANK = 1.0                                                     # listwise loss of the attn_rank residual
 W_DEC, DEC_TAU = 1.0, 0.05                                       # decision loss of attn_indep_dec
 W_ANSWER, W_COUNT, W_CUT = 0.5, 0.25, 1.0                         # decision behaviour taught by a teacher
+W_VOTE, VOTE_T = 1.0, 1.0                                         # rerankers' vote as a listwise ranking teacher
 
 
 def targets(batch: dict, threshold: int) -> dict:
@@ -95,6 +100,15 @@ def objective(out: dict, batch: dict, threshold: int, hurdle: bool, teacher: boo
         loss_rank = (torch.logsumexp(sc[hp], 1) - torch.logsumexp(pos[hp], 1)).mean()
         loss = loss + W_RANK * loss_rank
         logs["rank"] = float(loss_rank.detach())
+    if "t_vote" in batch and "r_eff" in out:                     # ranking teacher: the rerankers' vote
+        tv, val = batch["t_vote"].float(), out["valid"]
+        hv = (~torch.isnan(tv) | ~val).all(1)
+        if hv.any():
+            ls = (out["r_eff"] / batch["r"].std().clamp(min=1e-6)).masked_fill(~val, -1e4).log_softmax(1)
+            lt = (torch.nan_to_num(tv) / VOTE_T).masked_fill(~val, -1e4).log_softmax(1)
+            loss_vote = (lt.exp() * (lt - ls)).sum(1)[hv].mean()
+            loss = loss + W_VOTE * loss_vote
+            logs["vote"] = float(loss_vote.detach())
     if out.get("dec"):
         loss_dec = decision_loss(h, y, out["valid"], out.get("r_eff", batch["r"]), t["w_set"])
         loss = loss + W_DEC * loss_dec
