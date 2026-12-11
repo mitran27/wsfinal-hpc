@@ -9,57 +9,17 @@ A model folder ("bundle", written by `rerank qbundle`) holds everything inferenc
                        lowers the seldev Brier (two-parameter recalibration), the probability threshold with the best
                        mean F1, and split-conformal cut-offs for 90% / 95% coverage
 
-`LayaRankerQ.load(folder).predict(query, passages, ids, ranking=None, diversity=0.0)` returns one response per query.
-Its first block, `core`, is the compact answer: six outputs in six formats, each trained or calibrated on labelled
-queries and carrying its held-out check from decisions_eval.json:
-  ranking (ranked list), relevance (probability + interval per passage), answerability (query probability + action),
-  cutoff (how many results to show), guaranteed_set (set with 90% coverage), triage (accept / defer / reject).
-The rest of the response (below) is the full menu, all derived from the same probabilities.
-Every number comes from the same calibrated probabilities, so each part is usable on its own:
-
-  query_level  P(any relevant passage), expected number of relevant passages and its distribution, expected precision
-               / recall at 1, 3, 5, 10, P(a relevant passage in the top k) and the smallest k reaching 90% / 95% of it,
-               expected reciprocal rank, the expected-F1 curve U(k), uncertainty and ensemble disagreement (bits)
-  rankings     the final ranking (the chosen one, diversified when diversity > 0), the frozen reranker's, by calibrated
-               probability, the chosen one before diversification, the two rerankers' vote (stacked folders), the
-               ranker head's own (ranker heads in vote mode) and a diversified one (lam = diversity, or 0.5)
-  diversity    with passage texts: near-duplicate pairs, intra-list similarity and expected distinct relevant passages
-               in the top 10 of the final and of the diversified ranking (rerank.q.diversity)
-  decisions    26 decision models; each gives its rule, the returned ids in ranking order and the same calibrated
-               expectations (E[F1] exact under the model, expected relevant / precision / recall, P(at least one
-               relevant), expected distinct relevant passages):
-                 utility     expected_f1 (the main decision, k = 0 abstains), expected_f0.5, expected_f2
-                 threshold   the calib threshold with the best mean F1
-                 cost        Bayes rules for a missed : wrong cost of 1:1, 3:1, 1:3 (with expected cost);
-                             cost_sensitive(response, cost_fp, cost_fn, cost_per_item) for any other costs
-                 three-way   accept / defer to a person / reject (Chow's rule, deferral cost 0.2)
-                 guarantee   conformal sets (P(set holds a relevant passage) >= 90% / 95%), conformal recall control
-                             (expected share kept >= 80% / 90%, Angelopoulos et al. 2022), selective answering with the
-                             most probable passage at a guaranteed precision (80% / 90%, Learn-then-Test)
-                 budget      top 1 / 3 / 5 / 10, smallest k with 90% / 95% of P(any relevant), 90% expected recall,
-                             80% expected precision
-                 diversity   expected-F1 cut of the diversified ranking; RAG context within 256 / 512 words that
-                             maximises the expected number of distinct relevant passages
-                 routing     answer with one passage (if it passes the 90%-precision test), return a set, or abstain
-  decision     the main decision again (expected F1), with its confidence U(best k > 0) - U(0)
-  applications search-engine uses from the CS 6913 lectures, each checked against labels in decisions_eval.md:
-                 cascade     reranking depth needed in the first-stage order (90% / 99% of expected relevant), first
-                             page P(hit) and expected precision before and after reranking (lectures 1, 6, 9)
-                 tiering     fall through to the next index tier when P(relevant in the top 10) < 0.5 (lectures 3, 9)
-                 caching     cacheable result page: the cut-off wins expected F1 by >= 0.05 (lecture 3)
-                 user_model  cascade user: click probability per rank, P(abandoning the first page), expected results
-                             read to find 1 / 2 / 3 relevant, position-switch test pairs, answer shape (lecture 7)
-                 snippets    per passage, the 30-word query-dependent snippet (with texts and query; lecture 3)
-  passages     per passage: rank in every ranking, raw and adjusted score, P(relevant), independent P(relevant), a
-               Venn-Abers interval and point estimate (Vovk & Petej 2014), uncertainty (bits), P(first relevant
-               passage is this one), ensemble spread, redundancy, P(novel relevant), the near-duplicate it repeats,
-               the three-way label and every decision model that returns it
-  summary      what to do next: recommended_action (SERVE_DIRECT_ANSWER / SERVE_LIST / ABSTAIN), overall_confidence
-               (P(the served list holds a relevant passage); when abstaining, P(nothing is relevant)), cutoff_index,
-               score and probability margins top 1 - top 2, candidates not served, layout hints (direct answer, no
-               results, collapse near-duplicates)
-  settings     the ranking used ("reranker" or "vote"), the diversity lam, whether texts were given, model version
-  trace_id     a hash of model, query, candidates and lam, to join a response with later clicks or citations
+`LayaRankerQ.load(folder).predict(query, passages, ids, ranking=None, diversity=0.0)` returns one response per query:
+query, model, candidates, trace_id, settings and `core`, six outputs in six formats. Each states how it was trained or
+calibrated and carries its held-out check from the folder's decisions_eval.json:
+  ranking         ranked list: the frozen reranker's order (diversity > 0 re-orders it against near-duplicates)
+  relevance       probability per passage with a Venn-Abers interval: the trained decision head, calibrated on calib
+  answerability   P(any candidate is relevant) and an action: SERVE_DIRECT_ANSWER / SERVE_LIST / ABSTAIN
+  cutoff          how many results to show: the k with the highest expected F1 (k = 0 abstains)
+  guaranteed_set  split-conformal set holding a relevant passage with probability >= 0.90
+  triage          per passage accept / defer to a person / reject (Chow's rule, deferral cost 0.2)
+report() computes these from one set of calibrated probabilities (with a few internal decision models that
+decisions_eval checks); its full dict is internal.
 Each model folder also scores every decision model on held-out queries (decisions_eval.md / .json: TREC DL fully
 judged subpools and zero-relevant pools, MS MARCO dev with the guarantee checks).
 A bundle may hold several heads (`--model <variant>:ens`, every seed): their logits are averaged, the deep-ensemble recipe
@@ -406,7 +366,7 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
     from rerank.decision import set_scores
     from rerank.q import diversity as D
     from rerank.q import stack
-    acc, fam, apps, core = {}, {}, {}, {}
+    acc, fam, core = {}, {}, {}
     for s in ("dl19", "dl20", "dev"):
         files = [qdir / m / f"{s}.npz" for m in names]
         if not all(f.exists() for f in files):
@@ -469,37 +429,12 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
                 if rel:
                     rej = {row["id"] for row in rep["passages"] if row["three_way"] == "reject"}
                     cc["relevant_rejected"].append(len(rej & rel) / len(rel))
-                ap, fin = rep["applications"], rep["rankings"]["final"]
-                g = apps.setdefault(group, defaultdict(list))
-                found10 = bool(set(fin[:SERP]) & rel)
-                g["p_abandon_predicted"].append(ap["user_model"]["p_abandon_first_page"])
-                g["abandon_actual"].append(float(not found10))
-                g["fall_through"].append(float(ap["tiering"]["fall_through"]))
-                if ap["tiering"]["fall_through"]:
-                    g["fall_through_right"].append(float(not found10))   # no relevant result on the first page
-                elif rel:
-                    g["kept_right"].append(float(found10))
-                fk = ap["user_model"]["find_k"]["1"]
-                g["read_predicted"].append(fk["expected_results_read"])
-                pos = [j + 1 for j, x in enumerate(fin[:SERP]) if x in rel]
-                g["read_actual"].append(float(pos[0] if pos else min(SERP, len(ids))))
-                d90 = ap["cascade"]["rerank_depth"]["0.90"]
-                if rel:
-                    g["depth90_coverage"].append(sum(1 for x in ids[:d90] if x in rel) / len(rel))
-                g["depth90"].append(float(d90))
-                g["candidates"].append(float(len(ids)))
-                sc1 = set_scores(rep["decisions"]["expected_f1"]["returned"], rel)["f1"]
-                g["f1_cached" if ap["caching"]["cacheable"] else "f1_not_cached"].append(sc1)
-                g["cacheable"].append(float(ap["caching"]["cacheable"]))
     out = {g: {n: {"family": fam[n], "queries": len(r["f1"]), **{k: float(np.mean(v)) for k, v in r.items()},
                    **({"answered": len(r["precision"])} if "precision" in r else {}),
                    **({"with_relevant": len(r["hit"])} if "hit" in r else {})}
                for n, r in d.items()} for g, d in acc.items()}
     if core:
         out["core_checks"] = {g: _core_checks(d) for g, d in core.items()}
-    if apps:
-        out["applications"] = {g: {k_: {"mean": float(np.mean(v)), "queries": len(v)} for k_, v in d.items()}
-                               for g, d in apps.items()}
     if out:
         out["protocol"] = {"dl": "TREC DL 2019 + 2020 fully judged subpools, relevance = grade >= 2",
                            "dl_zero": "zero-relevant DL pools: the right answer is to return nothing",
@@ -572,26 +507,6 @@ def _decisions_md(ev: dict, name: str) -> str:
         L += ["", f"Routing on DL: single answer {f(r.get('share_single_answer'), 2)}, return a set "
                   f"{f(r.get('share_return_set'), 2)}, abstain {f(r.get('share_abstain'), 2)}; on zero-relevant pools "
                   f"it abstains {f(z.get('route', {}).get('share_abstain'), 2)} of the time."]
-    ap = ev.get("applications", {})
-    if ap:
-        m = lambda g, k_, d=3: f(ap.get(g, {}).get(k_, {}).get("mean"), d)
-        q = lambda g, k_: ap.get(g, {}).get(k_, {}).get("queries", 0)
-        L += ["", "## Application outputs against the labels (first page = top 10 of the final ranking)", "",
-              "| Output | predicted | realized |", "|---|---|---|"]
-        for g, lab in (("dl", "DL"), ("dl_zero", "DL zero-relevant"), ("dev", "dev")):
-            if g not in ap:
-                continue
-            L.append(f"| {lab}: first page has no relevant result (abandonment) | {m(g, 'p_abandon_predicted')} | "
-                     f"{m(g, 'abandon_actual')} |")
-            L.append(f"| {lab}: results read until the first relevant (cascade user) | {m(g, 'read_predicted', 2)} | "
-                     f"{m(g, 'read_actual', 2)} |")
-            L.append(f"| {lab}: fall through to the next tier — rate / right when flagged ({q(g, 'fall_through_right')}) "
-                     f"/ first page has a relevant result when kept | {m(g, 'fall_through', 2)} | "
-                     f"{m(g, 'fall_through_right', 2)} / {m(g, 'kept_right', 2)} |")
-            L.append(f"| {lab}: rerank depth for 90% of expected relevant (mean of {m(g, 'candidates', 0)} "
-                     f"candidates) — relevant passages covered | {m(g, 'depth90', 1)} | {m(g, 'depth90_coverage')} |")
-            L.append(f"| {lab}: cacheable pages — F1 when cached / not cached | {m(g, 'cacheable', 2)} | "
-                     f"{m(g, 'f1_cached')} / {m(g, 'f1_not_cached')} |")
     return "\n".join(L) + "\n"
 
 
@@ -705,32 +620,20 @@ class LayaRankerQ:
         rep = report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
                      model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity,
                      orders=others)
-        rep = {**{k_: rep[k_] for k_ in ("query", "model", "candidates", "trace_id")},
-               "core": core(rep, self.evidence), **rep}
-        rep["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None,
+        out = {**{k_: rep[k_] for k_ in ("query", "model", "candidates", "trace_id")},
+               "core": core(rep, self.evidence)}
+        out["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None,
                            "model_version": {"heads": self.info.get("heads", []), "backbone": self.info.get("backbone_tag"),
                                              "calibration": self.calib.get("calib_split", "calib"),
                                              "temperature": bool(self.calib.get("temperature", {}).get("used"))}}
-        return rep
+        return out
 
 
 # ---------------------------------------------------------------- the response
-FBETA = (0.5, 2.0)                  # precision-leaning and recall-leaning expected-F cuts next to F1
-COSTS = ((1, 1), (3, 1), (1, 3))    # Bayes rules: (cost of a missed relevant passage, cost of a wrong one returned)
 DEFER = 0.2                         # three-way decision: cost of deferring a passage to a person (an error costs 1)
-CONTEXT_WORDS = (256, 512)          # context budgets for retrieval-augmented generation (words)
-MIN_GAIN = 0.01                     # a context passage must add >= this many expected distinct relevant passages
 LAM_DEFAULT = 0.5                   # lam of the diversified decision when the request leaves diversity at 0
 SHOWN = 20                          # ids listed per ranking (every passage carries its position in each ranking)
-# application outputs (CS 6913 lectures: cascades and tiering L1/L6/L9, result caching and snippets L3, user and click
-# models L7)
-SERP = 10                           # results on the first result page
-CASCADE_MASS = (0.90, 0.99)         # share of the expected relevant passages the reranking depth must cover
-FALL_THROUGH = 0.5                  # fall through to the next tier when P(a relevant passage in the top 10) < this
-CACHE_MARGIN = 0.05                 # cache the page when the chosen cut-off wins expected F1 by >= this
-SWITCH_GAP = 0.05                   # adjacent results closer than this in P(relevant): position-switch test pair
-FIND_K = (1, 2, 3)                  # user wants k relevant results (search length)
-SNIPPET_WORDS = 30                  # query-dependent snippet window (words)
+SERP = 10                           # the first result page (held-out ranking checks)
 
 
 def _entropy_bits(p):
@@ -757,126 +660,6 @@ def _expected_f(b, sel, a: float, u: float, beta: float = 1.0) -> float:
     t, r = _pb(b[m]), _pb(b[~m])
     T, R, bb = np.arange(len(t))[:, None], np.arange(len(r))[None, :], beta * beta
     return float(a / max(u, 1e-300) * (np.outer(t, r) * ((1 + bb) * T / (bb * (T + R) + k))).sum())
-
-
-def _f_curve(order_b, a: float, u: float, beta: float, cap: int = decide.CAP) -> np.ndarray:
-    """U_beta(k) = E[F_beta(top k)], k = 0..min(cap, n), along a ranking (beta = 1 is decide.utilities)."""
-    n = len(order_b)
-    pre, suf = _prefix_pmfs(order_b), _prefix_pmfs(order_b[::-1])
-    out = np.zeros(min(cap, n) + 1)
-    out[0] = 1.0 - a
-    bb = beta * beta
-    for k in range(1, len(out)):
-        t, r = pre[k], suf[n - k]
-        T, R = np.arange(len(t))[:, None], np.arange(len(r))[None, :]
-        out[k] = a / max(u, 1e-300) * float((np.outer(t, r) * ((1 + bb) * T / (bb * (T + R) + k))).sum())
-    return out
-
-
-def _context(p, S, words, budget: int, order) -> list:
-    """Context for retrieval-augmented generation: repeatedly add the passage with the largest gain in expected
-    distinct relevant passages per word that still fits, while the gain is >= MIN_GAIN; returned in ranking order."""
-    cover, taken, left = np.ones(len(p)), np.zeros(len(p), dtype=bool), float(budget)
-    while True:
-        g = p * cover
-        ok = ~taken & (words <= left) & (g >= MIN_GAIN)
-        if not ok.any():
-            break
-        v = np.where(ok, g / words, -1.0)[order]
-        j = int(order[int(np.argmax(v))])                          # ties: the higher-ranked passage
-        taken[j], left = True, left - words[j]
-        cover *= 1.0 - p[j] * S[:, j]
-    return [int(i) for i in order if taken[i]]
-
-
-def _snippet(text: str, qterms: dict, width: int = SNIPPET_WORDS) -> str:
-    """Query-dependent snippet (lecture 3): the window of `width` words, starting 3 words before a query term, holding
-    the most query-term weight (idf of each distinct term counted once; ties: the earliest), ellipses where cut."""
-    words = (text or "").split()
-    if len(words) <= width:
-        return " ".join(words)
-    from rerank.q.diversity import TOKEN
-    toks = [set(TOKEN.findall(w.lower())) for w in words]
-    hits = [j for j, t in enumerate(toks) if t & qterms.keys()]
-    best, at = -1.0, 0
-    for i in sorted({min(max(0, j - 3), len(words) - width) for j in hits}) or [0]:   # start just before a match
-        seen = set().union(*toks[i:i + width])
-        sc = sum(wt for t, wt in qterms.items() if t in seen)
-        if sc > best + 1e-12:
-            best, at = sc, i
-    return ("… " if at else "") + " ".join(words[at:at + width]) + (" …" if at + width < len(words) else "")
-
-
-def _applications(p, b, a, u, order, U, k, hit, first, query=None, texts=None) -> tuple[dict, dict]:
-    """Search-engine application outputs from the same calibrated probabilities (CS 6913 lectures 1, 3, 6, 7, 9), and
-    per-passage snippets. Returns (block, snippet by passage index)."""
-    n = len(p)
-    s = a / max(u, 1e-300)                                       # hurdle: P(event within C >= 1) = a/u * P_b(event)
-    top = min(SERP, n)
-
-    def p_hit(sel):
-        return float(s * (1.0 - np.prod(1.0 - b[np.asarray(sel, dtype=int)]))) if len(sel) else 0.0
-
-    ec = float(p.sum())
-    cum_in = np.cumsum(p)                                        # along the input (first-stage) order
-    depth = {f"{c:.2f}": (int(np.searchsorted(cum_in, c * ec - 1e-12) + 1) if ec > 0 else 0) for c in CASCADE_MASS}
-    inp = np.arange(n)
-    cascade = {"rule": "how deep the reranker had to go in the first-stage order to cover this share of the expected "
-                       "relevant passages (a cascade can stop there)",
-               "rerank_depth": depth,
-               "p_hit_top10": {"first_stage": p_hit(inp[:top]), "reranked": p_hit(order[:top])},
-               "expected_precision_at_10": {"first_stage": float(p[inp[:top]].mean()),
-                                            "reranked": float(p[order[:top]].mean())}}
-    h10 = float(hit[top - 1])
-    tier = {"fall_through": h10 < FALL_THROUGH, "p_hit_top10": h10,
-            "rule": f"send the query to the next index tier (or retrieve more candidates) when P(a relevant passage in "
-                    f"the top {SERP}) < {FALL_THROUGH:g}"}
-    others = np.delete(U, k)
-    margin = float(U[k] - others.max()) if len(others) else float(U[k])
-    cache = {"cacheable": margin >= CACHE_MARGIN, "decision_margin": margin,
-             "rule": f"cache the result page when its cut-off beats every other cut-off by >= {CACHE_MARGIN:g} expected "
-                     f"F1 (a small change in the scores would not change the page)"}
-    # cascade user model: the user reads the first page top-down and stops once k relevant results are found
-    bo = b[order[:top]]
-    dist = np.zeros(max(FIND_K) + 1)
-    dist[0] = 1.0                                                # P_b(c relevant among the results read so far)
-    exam = {}
-    found = {kk: np.zeros(top) for kk in FIND_K}
-    for i in range(top):
-        for kk in FIND_K:
-            found[kk][i] = s * bo[i] * dist[kk - 1]              # the kk-th relevant result is at rank i + 1
-        nd = dist * (1 - bo[i])
-        nd[1:] += dist[:-1] * bo[i]
-        dist = nd
-    for kk in FIND_K:
-        f_ = found[kk]
-        exam[str(kk)] = {"expected_results_read": float(np.dot(np.arange(1, top + 1), f_) + top * (1 - f_.sum())),
-                         "p_found_on_first_page": float(f_.sum())}
-    p_ord = p[order[:top]]
-    pairs = [[int(i + 1), int(i + 2)] for i in range(top - 1) if abs(p_ord[i] - p_ord[i + 1]) < SWITCH_GAP]
-    shape = "none" if a < 0.5 else ("single" if first[0] >= 0.5 and ec < 1.5 else "multiple")
-    user = {"model": "cascade: the user reads the first page top-down and stops at the k-th relevant result",
-            "p_click_at": [float(x) for x in first[:top]],
-            "p_abandon_first_page": 1.0 - h10,
-            "find_k": exam,
-            "position_test_pairs": pairs,
-            "position_test_rule": f"adjacent results whose P(relevant) differs by < {SWITCH_GAP:g}: candidates for a "
-                                  f"bucket test that switches them (position bias, lecture 7)",
-            "answer_shape": shape,
-            "answer_shape_rule": "single: one result is likely the answer (as for navigational queries); multiple: "
-                                 "several relevant results expected; none: likely no relevant result. From the "
-                                 "probabilities, not a query-intent classifier"}
-    block = {"cascade": cascade, "tiering": tier, "caching": cache, "user_model": user}
-    snip = {}
-    if texts is not None and query:
-        from rerank.q.diversity import TOKEN
-        docs = [set(TOKEN.findall((t or "").lower())) for t in texts]
-        qt = set(TOKEN.findall(query.lower()))
-        qterms = {t: float(np.log((n + 1) / (1 + sum(t in d for d in docs))) + 1.0) for t in qt}
-        snip = {i: _snippet(texts[i], qterms) for i in range(n)}
-        block["snippets"] = {"rule": f"the {SNIPPET_WORDS}-word window with the most query-term weight (idf in the "
-                                     f"pool), per passage"}
-    return block, snip
 
 
 def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None,
@@ -923,10 +706,6 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         mi = _entropy_bits(M.mean(0)) - np.mean([_entropy_bits(m) for m in M], 0)   # mutual information (BALD), bits
     prec = {kk: float(ps[:kk].sum() / kk) for kk in AT if kk <= n}
     rec = {kk: float(ps[:kk].sum() / ec) if ec > 0 else 0.0 for kk in AT if kk <= n}
-    cum = np.cumsum(ps)
-    k_rec = int(np.searchsorted(cum, 0.9 * ec) + 1) if ec > 0 else 0
-    good = [kk for kk in range(1, n + 1) if cum[kk - 1] / kk >= 0.8]
-    k_prec = max(good) if good else 0
     va = calib.get("venn_abers")
     if va:
         g = np.asarray(va["grid"])
@@ -971,21 +750,6 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     confidence = float(U[1:].max() - U[0]) if len(U) > 1 else float(-U[0])
     put("expected_f1", "utility", "the top k of the final ranking with the highest expected F1; k = 0 abstains",
         order[:k], abstain=k == 0, confidence=confidence)
-    for beta in FBETA:
-        kb = int(np.argmax(_f_curve(b[order], a, u, beta)))
-        put(f"expected_f{beta:g}", "utility", f"the top k with the highest expected F{beta:g} "
-            f"({'precision' if beta < 1 else 'recall'} weighs more); k = 0 abstains", order[:kb], abstain=kb == 0)
-    t = calib["threshold"]
-    put("threshold", "threshold", f"P(relevant) >= {t:.3f}, the threshold with the best mean F1 on calib (at most "
-        f"{decide.CAP})", [i for i in order if p[i] >= t][:decide.CAP])
-    for cfn, cfp in COSTS:
-        tc = cfp / (cfp + cfn)
-        sel = [i for i in order if p[i] >= tc]
-        rest = np.ones(n, dtype=bool)
-        rest[sel] = False
-        put(f"bayes_cost_{cfn}:{cfp}", "cost", f"return a passage iff P(relevant) >= {tc:.2f}: a missed relevant "
-            f"passage costs {cfn}, a wrong one {cfp} (Bayes rule)", sel,
-            expected_cost=float((1 - p[sel]).sum() * cfp + p[rest].sum() * cfn))
     acc = [i for i in order if p[i] >= 1 - DEFER]
     dfr = [i for i in order if DEFER < p[i] < 1 - DEFER]
     rej = p <= DEFER
@@ -997,34 +761,12 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
     for c, lc in calib["conformal_lambda"].items():
         put(f"conformal_{c}", "guarantee", f"P(relevant) >= {lc:.4f}", [i for i in order if p[i] >= lc],
             guarantee=f"P(the set holds a relevant passage) >= {c} for queries like {split}")
-    for c, lc in calib.get("recall_control_lambda", {}).items():
-        put(f"recall_controlled_{c}", "guarantee", f"P(relevant) >= {lc:.4f}", [i for i in order if p[i] >= lc],
-            guarantee=f"expected share of relevant passages kept >= {c} for queries like {split}")
     top = int(order[int(np.argmax(p[order]))])                     # the most probable passage (ties: ranked higher)
     for c, tau in calib.get("selective_answer_tau", {}).items():
         ans = bool(p[top] >= tau)
         put(f"selective_top1_{c}", "guarantee", f"answer with the most probable passage iff its P(relevant) >= {tau:g}",
             [top] if ans else [], answer=ans,
             guarantee=f"precision of answered queries >= {c} with probability >= {1 - DELTA:.2f}, queries like {split}")
-    for kk in AT:
-        if kk <= n:
-            put(f"top_{kk}", "budget", f"the first {kk} of the final ranking", order[:kk])
-    for c, kk in k_hit.items():
-        put(f"hit_{c}", "budget", f"the smallest k with P(a relevant passage in the top k) >= {c} x P(any relevant)",
-            order[:kk])
-    put("recall_90", "budget", "the smallest k whose expected recall reaches 90%", order[:k_rec])
-    put("precision_80", "budget", "the largest k keeping 80% expected precision", order[:k_prec])
-    if S is not None:
-        kd = int(np.argmax(decide.utilities(b[dord], a, u)))
-        put("diversified", "diversity", f"the top k with the highest expected F1 along the ranking diversified with "
-            f"lam = {lam_d:g}", dord[:kd], **{"lambda": lam_d})
-        words = np.array([max(1, len(D.TOKEN.findall((x or "").lower()))) for x in texts], dtype=float) \
-            if texts is not None else None
-        for W in CONTEXT_WORDS if words is not None else ():
-            sel = _context(p, S, words, W, order)
-            put(f"context_{W}_words", "diversity", f"the most expected distinct relevant passages within {W} words "
-                f"(greedy gain per word while the gain is >= {MIN_GAIN:g})", sel,
-                words=int(words[sel].sum()) if sel else 0)
     s90 = dec.get("selective_top1_0.90")
     if s90 is not None and s90["answer"]:
         act, why, sel = "single_answer", "the most probable passage passes the 90%-precision test", [top]
@@ -1083,7 +825,6 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         "layout_hints": [h for h, on in (("direct_answer", act == "single_answer"), ("no_results", act == "abstain"),
                                          ("collapse_near_duplicates", bool(dup_ret))) if on],
     }
-    apps, snip = _applications(p, b, a, u, order, U, k, hit, first, query=query, texts=texts)
     by = {}
     for nm, e in dec.items():
         for x in e["returned"]:
@@ -1099,8 +840,6 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
                "uncertainty_bits": float(ent[i]), "p_first_relevant": first_of[i], "returned": str(ids[i]) in main,
                "three_way": "accept" if p[i] >= 1 - DEFER else ("reject" if p[i] <= DEFER else "defer"),
                "selected_by": by.get(str(ids[i]), [])}
-        if i in snip:
-            row["snippet"] = snip[i]
         if members is not None:
             row["p_relevant_ensemble_std"] = float(sd[i])
         if div is not None:
@@ -1142,7 +881,6 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         "decision": {"policy": "maximise expected F1 (at most 10 results)", "k": k, "abstain": k == 0,
                      "returned": [str(ids[i]) for i in order[:k]], "expected_f1": float(U[k]), "confidence": confidence},
         "decisions": dec,
-        "applications": apps,
         "passages": rows,
     }
 
@@ -1154,7 +892,7 @@ CORE = ("ranking", "relevance", "answerability", "cutoff", "guaranteed_set", "tr
 def core(rep: dict, ev: dict | None = None) -> dict:
     """The six outputs a search system needs, each in a different format, each trained or calibrated on labelled
     queries and each checked on held-out ones (ev: the folder's decisions_eval.json). Everything else in the response
-    (26 decision models, applications) is derived from the same probabilities and stays in the full response."""
+    is internal: it computes these six from the same probabilities and is what decisions_eval.json checks."""
     ev = ev or {}
     ck = ev.get("core_checks", {})
     dl, dz, dv = ck.get("dl", {}), ck.get("dl_zero", {}), ck.get("dev", {})
@@ -1216,19 +954,3 @@ def core(rep: dict, ev: dict | None = None) -> dict:
                                 dl_share_relevant_rejected=dl.get("relevant_rejected"))},
     }
     return out
-
-
-# ---------------------------------------------------------------- extension point: any application's own costs
-def cost_sensitive(rep: dict, cost_fp: float = 1.0, cost_fn: float = 1.0, cost_per_item: float = 0.0,
-                   max_items: int | None = None) -> dict:
-    """Bayes decision from the report's probabilities for an application that states its own costs: passage i is worth
-    returning iff p_i * cost_fn > (1 - p_i) * cost_fp + cost_per_item (precision- vs recall-heavy uses, paid context
-    tokens). Probabilities are calibrated, so the expected cost is meaningful."""
-    rows = sorted(rep["passages"], key=lambda r: r["rank"])
-    keep = [r for r in rows if r["p_relevant"] * cost_fn > (1 - r["p_relevant"]) * cost_fp + cost_per_item]
-    keep = keep[:max_items] if max_items else keep
-    chosen = {r["id"] for r in keep}
-    cost = sum((1 - r["p_relevant"]) * cost_fp + cost_per_item for r in keep) + \
-        sum(r["p_relevant"] * cost_fn for r in rows if r["id"] not in chosen)
-    return {"returned": [r["id"] for r in keep], "expected_cost": float(cost),
-            "threshold": (cost_fp + cost_per_item) / (cost_fp + cost_fn)}

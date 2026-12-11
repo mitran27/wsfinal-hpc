@@ -136,11 +136,18 @@ def final():
     if m:
         out.append(f"      expected-F1 decision on DL: F1 {m['f1']:.3f} (it expected {m['expected_f1']:.3f}), "
                    f"returns nothing on {z.get('expected_f1', {}).get('empty', 0):.0%} of zero-relevant pools")
-    for n, key, what in (("conformal_0.90", "hit", "holds a relevant passage"), ("recall_controlled_0.90", "recall",
-                         "share of relevant kept"), ("selective_top1_0.90", "precision", "precision when answering")):
+    for n, key, what in (("conformal_0.90", "hit", "holds a relevant passage"),
+                         ("selective_top1_0.90", "precision", "precision when answering")):
         x = dv.get(n)
         if x and key in x:
             out.append(f"      dev {n:24s} {what}: {x[key]:.3f} (target 0.90)")
+    ck = ev.get("core_checks", {})
+    c, d = ck.get("dl", {}), ck.get("dev", {})
+    g = lambda x, k: f"{x[k]:.3f}" if k in x else "-"
+    if ck:
+        out.append(f"      core: DL nDCG@10 {g(c, 'ndcg10')}, dev MRR@10 {g(d, 'mrr10')}; ECE DL {g(c, 'ece')} / dev "
+                   f"{g(d, 'ece')}; P(any) DL {g(c, 'mean_p_any')} vs {g(c, 'share_with_relevant')} real; "
+                   f"relevant rejected by triage (DL) {g(c, 'relevant_rejected')}")
     return out
 
 
