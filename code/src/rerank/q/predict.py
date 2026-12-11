@@ -10,6 +10,11 @@ A model folder ("bundle", written by `rerank qbundle`) holds everything inferenc
                        mean F1, and split-conformal cut-offs for 90% / 95% coverage
 
 `LayaRankerQ.load(folder).predict(query, passages, ids, ranking=None, diversity=0.0)` returns one response per query.
+Its first block, `core`, is the compact answer: six outputs in six formats, each trained or calibrated on labelled
+queries and carrying its held-out check from decisions_eval.json:
+  ranking (ranked list), relevance (probability + interval per passage), answerability (query probability + action),
+  cutoff (how many results to show), guaranteed_set (set with 90% coverage), triage (accept / defer / reject).
+The rest of the response (below) is the full menu, all derived from the same probabilities.
 Every number comes from the same calibrated probabilities, so each part is usable on its own:
 
   query_level  P(any relevant passage), expected number of relevant passages and its distribution, expected precision
@@ -374,6 +379,25 @@ def build_bundle(cfg, qdir: Path, model: str, dest: Path, calib_split: str = "ca
 EVAL_DEV = 500                              # dev queries for the guarantee checks (the first ones of the export)
 
 
+def _ece(p, y, bins: int = 10) -> float:
+    """Expected calibration error, equal-width bins."""
+    p, y = np.asarray(p), np.asarray(y)
+    k = np.minimum((p * bins).astype(int), bins - 1)
+    return float(sum(abs(p[k == j].mean() - y[k == j].mean()) * (k == j).mean() for j in range(bins) if (k == j).any()))
+
+
+def _core_checks(d: dict) -> dict:
+    out = {"passages": len(d["p"]), "ece": _ece(d["p"], d["y"]),
+           "brier": float(np.mean((np.asarray(d["p"]) - np.asarray(d["y"])) ** 2)),
+           "mean_p": float(np.mean(d["p"])), "relevant_rate": float(np.mean(d["y"])),
+           "queries": len(d["p_any"]), "mean_p_any": float(np.mean(d["p_any"])),
+           "share_with_relevant": float(np.mean(d["any"]))}
+    for k_ in ("ndcg10", "mrr10", "relevant_rejected"):
+        if d.get(k_):
+            out[k_] = float(np.mean(d[k_]))
+    return out
+
+
 def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, ranking: dict, tag: str) -> dict:
     """Every decision model of a folder on held-out queries, scored from its heads' exports with the inference code
     (the folder's default ranking, diversity 0): TREC DL fully judged subpools (relevance = grade >= 2: exact
@@ -382,7 +406,7 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
     from rerank.decision import set_scores
     from rerank.q import diversity as D
     from rerank.q import stack
-    acc, fam, apps = {}, {}, {}
+    acc, fam, apps, core = {}, {}, {}, {}
     for s in ("dl19", "dl20", "dev"):
         files = [qdir / m / f"{s}.npz" for m in names]
         if not all(f.exists() for f in files):
@@ -427,6 +451,24 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
                     if name == "route":
                         for act in ("single_answer", "return_set", "abstain"):
                             rec[f"share_{act}"].append(float(e["action"] == act))
+                cc = core.setdefault(group, defaultdict(list))
+                grade = {x: int(g_) for x, g_ in zip(ids, ex.grade[sl])}
+                for row in rep["passages"]:
+                    cc["p"].append(row["p_relevant"])
+                    cc["y"].append(float(row["id"] in rel))
+                fin10 = rep["rankings"]["final"][:SERP]
+                if dl and kind == "sub":                          # nDCG@10, linear gains, ideal from the judged subpool
+                    gains = sorted(grade.values(), reverse=True)[:SERP]
+                    idcg = sum(g_ / np.log2(j + 2) for j, g_ in enumerate(gains))
+                    if idcg > 0:
+                        cc["ndcg10"].append(sum(grade[x] / np.log2(j + 2) for j, x in enumerate(fin10)) / idcg)
+                elif not dl:
+                    cc["mrr10"].append(next((1.0 / (j + 1) for j, x in enumerate(fin10) if x in rel), 0.0))
+                cc["p_any"].append(rep["query_level"]["p_any_relevant"])
+                cc["any"].append(float(bool(rel)))
+                if rel:
+                    rej = {row["id"] for row in rep["passages"] if row["three_way"] == "reject"}
+                    cc["relevant_rejected"].append(len(rej & rel) / len(rel))
                 ap, fin = rep["applications"], rep["rankings"]["final"]
                 g = apps.setdefault(group, defaultdict(list))
                 found10 = bool(set(fin[:SERP]) & rel)
@@ -453,6 +495,8 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
                    **({"answered": len(r["precision"])} if "precision" in r else {}),
                    **({"with_relevant": len(r["hit"])} if "hit" in r else {})}
                for n, r in d.items()} for g, d in acc.items()}
+    if core:
+        out["core_checks"] = {g: _core_checks(d) for g, d in core.items()}
     if apps:
         out["applications"] = {g: {k_: {"mean": float(np.mean(v)), "queries": len(v)} for k_, v in d.items()}
                                for g, d in apps.items()}
@@ -483,6 +527,32 @@ def _decisions_md(ev: dict, name: str) -> str:
         L.append(f"| {n} | {fam} | {f(a.get('expected_f1'))} | {f(a.get('f1'))} | {f(a.get('precision'))} | "
                  f"{f(a.get('recall'))} | {f(a.get('size'), 1)} | {f(a.get('distinct_relevant'), 2)} | "
                  f"{f(b.get('empty'), 2)} | {f(c.get('hit'))} | {f(c.get('precision'))} | {f(c.get('size'), 1)} |")
+    ck = ev.get("core_checks", {})
+    if ck:
+        c, d_, zz = ck.get("dl", {}), ck.get("dev", {}), ck.get("dl_zero", {})
+        L += ["", "## The six core outputs on held-out queries", "",
+              "| Output (format) | check | DL | dev |", "|---|---|---|---|",
+              f"| ranking (ranked list) | nDCG@10 (DL) / MRR@10 (dev) | {f(c.get('ndcg10'))} | {f(d_.get('mrr10'))} |",
+              f"| relevance (probability per passage) | ECE | {f(c.get('ece'))} | {f(d_.get('ece'))} |",
+              f"| | Brier | {f(c.get('brier'), 4)} | {f(d_.get('brier'), 4)} |",
+              f"| | mean p / relevant rate | {f(c.get('mean_p'))} / {f(c.get('relevant_rate'))} | "
+              f"{f(d_.get('mean_p'))} / {f(d_.get('relevant_rate'))} |",
+              f"| answerability (probability + action) | mean P(any) / share with a relevant passage | "
+              f"{f(c.get('mean_p_any'))} / {f(c.get('share_with_relevant'))} | {f(d_.get('mean_p_any'))} / "
+              f"{f(d_.get('share_with_relevant'))} |",
+              f"| | zero-relevant pools: mean P(any) / abstain rate | {f(zz.get('mean_p_any'))} / "
+              f"{f(z.get('route', {}).get('share_abstain'), 2)} | |",
+              f"| cutoff (variable-length list) | expected F1 / F1 | {f(dl.get('expected_f1', {}).get('expected_f1'))} / "
+              f"{f(dl.get('expected_f1', {}).get('f1'))} | {f(dv.get('expected_f1', {}).get('expected_f1'))} / "
+              f"{f(dv.get('expected_f1', {}).get('f1'))} |",
+              f"| guaranteed set (90% coverage) | coverage / mean size | {f(dl.get('conformal_0.90', {}).get('hit'))} / "
+              f"{f(dl.get('conformal_0.90', {}).get('size'), 1)} | {f(dv.get('conformal_0.90', {}).get('hit'))} / "
+              f"{f(dv.get('conformal_0.90', {}).get('size'), 1)} |",
+              f"| triage (accept / defer / reject) | precision of accepted / share of relevant rejected | "
+              f"{f(dl.get('three_way', {}).get('precision'))} / {f(c.get('relevant_rejected'))} | "
+              f"{f(dv.get('three_way', {}).get('precision'))} / {f(d_.get('relevant_rejected'))} |",
+              "", "Dev labels are sparse (unlabelled relevant passages count as misses), so dev ECE and precision are "
+              "pessimistic; the guarantees are stated for dev-like queries."]
     rows = []
     for n, r in dv.items():
         if n.startswith("conformal_"):
@@ -533,6 +603,8 @@ class LayaRankerQ:
         folder = Path(folder)
         self.info = json.loads((folder / "model.json").read_text())
         self.calib = json.loads((folder / "calibration.json").read_text())
+        ev = folder / "decisions_eval.json"
+        self.evidence = json.loads(ev.read_text()) if ev.exists() else None
         self.device = torch.device(device)
         files = sorted((folder / "heads").glob("*.pt")) or [folder / "head.pt"]
         self.heads = []
@@ -633,6 +705,8 @@ class LayaRankerQ:
         rep = report(z, sl, c.r, r_eff, np.array(ids), self.hurdle, self.calib, glog if self.graded else None,
                      model=self.info["source"], query=query, members=members, texts=texts, diversity=diversity,
                      orders=others)
+        rep = {**{k_: rep[k_] for k_ in ("query", "model", "candidates", "trace_id")},
+               "core": core(rep, self.evidence), **rep}
         rep["settings"] = {"ranking": mode, "diversity": float(diversity), "texts": texts is not None,
                            "model_version": {"heads": self.info.get("heads", []), "backbone": self.info.get("backbone_tag"),
                                              "calibration": self.calib.get("calib_split", "calib"),
@@ -1071,6 +1145,77 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         "applications": apps,
         "passages": rows,
     }
+
+
+# ---------------------------------------------------------------- the core response: six outputs, six formats
+CORE = ("ranking", "relevance", "answerability", "cutoff", "guaranteed_set", "triage")
+
+
+def core(rep: dict, ev: dict | None = None) -> dict:
+    """The six outputs a search system needs, each in a different format, each trained or calibrated on labelled
+    queries and each checked on held-out ones (ev: the folder's decisions_eval.json). Everything else in the response
+    (26 decision models, applications) is derived from the same probabilities and stays in the full response."""
+    ev = ev or {}
+    ck = ev.get("core_checks", {})
+    dl, dz, dv = ck.get("dl", {}), ck.get("dl_zero", {}), ck.get("dev", {})
+    D = lambda g, n, k_: ev.get(g, {}).get(n, {}).get(k_)
+    rows = sorted(rep["passages"], key=lambda r: r["rank"])
+    ds = rep["decisions"]
+    act = rep["summary"]["recommended_action"]
+    tw = {"accept": [], "defer": [], "reject": []}
+    for r in rows:
+        tw[r["three_way"]].append(r["id"])
+    conf = next((k_ for k_ in ds if k_.startswith("conformal_0.90")), None)
+
+    def checked(**kv):
+        kv = {k_: v for k_, v in kv.items() if v is not None}
+        return kv or "not yet checked (this folder has no decisions_eval.json)"
+
+    out = {
+        "ranking": {
+            "format": "ranked list (best first)",
+            "how": "the frozen reranker's order (the backbone, trained by its authors); diversity > 0 re-orders it "
+                   "against near-duplicates",
+            "value": rep["rankings"]["final"],
+            "held_out": checked(dl_ndcg_at_10=dl.get("ndcg10"), dev_mrr_at_10=dv.get("mrr10"))},
+        "relevance": {
+            "format": "probability per passage, with a Venn-Abers interval",
+            "how": "the trained decision head (taught decision behaviour by Laya) on the reranker's features; intercept "
+                   "and temperature fitted on held-out calib queries",
+            "value": [{"id": r["id"], "p": r["p_relevant"],
+                       **({"interval": r["p_interval_venn_abers"]} if "p_interval_venn_abers" in r else {})}
+                      for r in rows[:SHOWN]],
+            "held_out": checked(dl_ece=dl.get("ece"), dl_brier=dl.get("brier"), dev_ece=dv.get("ece"),
+                                dev_brier=dv.get("brier"))},
+        "answerability": {
+            "format": "probability for the query + an action (SERVE_DIRECT_ANSWER / SERVE_LIST / ABSTAIN)",
+            "how": "the trained set head: P(any candidate is relevant), calibrated on calib; the action follows the "
+                   "routing rule",
+            "value": {"p_any_relevant": rep["query_level"]["p_any_relevant"], "action": act},
+            "held_out": checked(dl_mean_p_any=dl.get("mean_p_any"), dl_share_with_relevant=dl.get("share_with_relevant"),
+                                zero_pools_abstain=D("dl_zero", "route", "share_abstain"),
+                                zero_pools_mean_p_any=dz.get("mean_p_any"))},
+        "cutoff": {
+            "format": "variable-length list (how many results to show)",
+            "how": "the k that maximises expected F1 under the calibrated probabilities (k = 0 abstains)",
+            "value": {"k": rep["decision"]["k"], "returned": rep["decision"]["returned"],
+                      "expected_f1": rep["decision"]["expected_f1"]},
+            "held_out": checked(dl_expected_f1=D("dl", "expected_f1", "expected_f1"), dl_f1=D("dl", "expected_f1", "f1"),
+                                dl_mean_k=D("dl", "expected_f1", "size"))},
+        "guaranteed_set": {
+            "format": "set with a coverage guarantee",
+            "how": "split-conformal threshold from calib: the set holds a relevant passage with probability >= 0.90",
+            "value": {"returned": ds[conf]["returned"] if conf else None, "target": 0.90},
+            "held_out": checked(dev_coverage=D("dev", "conformal_0.90", "hit"), dev_mean_size=D("dev", "conformal_0.90", "size"),
+                                dev_queries=D("dev", "conformal_0.90", "with_relevant"))},
+        "triage": {
+            "format": "label per passage: accept / defer to a person / reject",
+            "how": f"Chow's rule on the calibrated probabilities: accept if p >= {1 - DEFER:g}, reject if p <= {DEFER:g}",
+            "value": {"accept": tw["accept"], "defer": tw["defer"], "reject": len(tw["reject"])},
+            "held_out": checked(dl_precision_accepted=D("dl", "three_way", "precision"),
+                                dl_share_relevant_rejected=dl.get("relevant_rejected"))},
+    }
+    return out
 
 
 # ---------------------------------------------------------------- extension point: any application's own costs

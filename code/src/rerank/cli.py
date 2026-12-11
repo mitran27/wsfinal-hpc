@@ -319,9 +319,11 @@ def cmd_qdecide(cfg, args):
                 rep = m.predict(queries[q], [passages[i] for i in ids], ids, ranking=args.ranking, diversity=args.diversity)
             rep["qid"] = q
             reports.append(rep)
+    keep = ("query", "qid", "model", "candidates", "trace_id", "core", "settings")
+    view = reports if args.full else [{k: r[k] for k in keep if k in r} for r in reports]
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text("".join(json.dumps(r) + "\n" for r in reports))
+        args.out.write_text("".join(json.dumps(r) + "\n" for r in view))
     for r in reports:
         ql, d, ds = r["query_level"], r["decision"], r["decisions"]
         print(f"[{r.get('qid', '-')}] P(any relevant) {ql['p_any_relevant']:.3f}  E[#relevant] {ql['expected_relevant_count']:.2f}  "
@@ -330,7 +332,7 @@ def cmd_qdecide(cfg, args):
               f"conformal-90 size {ds['conformal_0.90']['k'] if 'conformal_0.90' in ds else '-'}  "
               f"{len(ds)} decision models")
     if not args.out and len(reports) == 1:
-        _print(reports[0])
+        _print(view[0])
 
 
 def cmd_xbundle(cfg, args):
@@ -449,6 +451,8 @@ def main(argv=None) -> None:
     s.add_argument("--cached", action="store_true", help="use cached reranker features of --split")
     s.add_argument("--ranking", choices=("reranker", "vote"), help="default: the model folder's (better seldev MRR@10)")
     s.add_argument("--diversity", type=float, default=0.0, help="lam in [0, 1]: 0 keeps the ranking, 1 = most diverse")
+    s.add_argument("--full", action="store_true", help="the full response (26 decision models, applications); "
+                   "default: the six core outputs")
     s.add_argument("--device", default="cpu"); s.add_argument("--out", type=Path); s.set_defaults(fn=cmd_qdecide)
     s = sub.add_parser("xbundle", help="build the transfer and dense/hybrid pool splits into one folder for upload")
     s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_xbundle)
