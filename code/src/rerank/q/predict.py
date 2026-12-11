@@ -37,6 +37,14 @@ Every number comes from the same calibrated probabilities, so each part is usabl
                              maximises the expected number of distinct relevant passages
                  routing     answer with one passage (if it passes the 90%-precision test), return a set, or abstain
   decision     the main decision again (expected F1), with its confidence U(best k > 0) - U(0)
+  applications search-engine uses from the CS 6913 lectures, each checked against labels in decisions_eval.md:
+                 cascade     reranking depth needed in the first-stage order (90% / 99% of expected relevant), first
+                             page P(hit) and expected precision before and after reranking (lectures 1, 6, 9)
+                 tiering     fall through to the next index tier when P(relevant in the top 10) < 0.5 (lectures 3, 9)
+                 caching     cacheable result page: the cut-off wins expected F1 by >= 0.05 (lecture 3)
+                 user_model  cascade user: click probability per rank, P(abandoning the first page), expected results
+                             read to find 1 / 2 / 3 relevant, position-switch test pairs, answer shape (lecture 7)
+                 snippets    per passage, the 30-word query-dependent snippet (with texts and query; lecture 3)
   passages     per passage: rank in every ranking, raw and adjusted score, P(relevant), independent P(relevant), a
                Venn-Abers interval and point estimate (Vovk & Petej 2014), uncertainty (bits), P(first relevant
                passage is this one), ensemble spread, redundancy, P(novel relevant), the near-duplicate it repeats,
@@ -374,7 +382,7 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
     from rerank.decision import set_scores
     from rerank.q import diversity as D
     from rerank.q import stack
-    acc, fam = {}, {}
+    acc, fam, apps = {}, {}, {}
     for s in ("dl19", "dl20", "dev"):
         files = [qdir / m / f"{s}.npz" for m in names]
         if not all(f.exists() for f in files):
@@ -419,10 +427,35 @@ def evaluate_decisions(cfg, qdir: Path, names: list, calib: dict, hurdle: bool, 
                     if name == "route":
                         for act in ("single_answer", "return_set", "abstain"):
                             rec[f"share_{act}"].append(float(e["action"] == act))
+                ap, fin = rep["applications"], rep["rankings"]["final"]
+                g = apps.setdefault(group, defaultdict(list))
+                found10 = bool(set(fin[:SERP]) & rel)
+                g["p_abandon_predicted"].append(ap["user_model"]["p_abandon_first_page"])
+                g["abandon_actual"].append(float(not found10))
+                g["fall_through"].append(float(ap["tiering"]["fall_through"]))
+                if ap["tiering"]["fall_through"]:
+                    g["fall_through_right"].append(float(not found10))   # no relevant result on the first page
+                elif rel:
+                    g["kept_right"].append(float(found10))
+                fk = ap["user_model"]["find_k"]["1"]
+                g["read_predicted"].append(fk["expected_results_read"])
+                pos = [j + 1 for j, x in enumerate(fin[:SERP]) if x in rel]
+                g["read_actual"].append(float(pos[0] if pos else min(SERP, len(ids))))
+                d90 = ap["cascade"]["rerank_depth"]["0.90"]
+                if rel:
+                    g["depth90_coverage"].append(sum(1 for x in ids[:d90] if x in rel) / len(rel))
+                g["depth90"].append(float(d90))
+                g["candidates"].append(float(len(ids)))
+                sc1 = set_scores(rep["decisions"]["expected_f1"]["returned"], rel)["f1"]
+                g["f1_cached" if ap["caching"]["cacheable"] else "f1_not_cached"].append(sc1)
+                g["cacheable"].append(float(ap["caching"]["cacheable"]))
     out = {g: {n: {"family": fam[n], "queries": len(r["f1"]), **{k: float(np.mean(v)) for k, v in r.items()},
                    **({"answered": len(r["precision"])} if "precision" in r else {}),
                    **({"with_relevant": len(r["hit"])} if "hit" in r else {})}
                for n, r in d.items()} for g, d in acc.items()}
+    if apps:
+        out["applications"] = {g: {k_: {"mean": float(np.mean(v)), "queries": len(v)} for k_, v in d.items()}
+                               for g, d in apps.items()}
     if out:
         out["protocol"] = {"dl": "TREC DL 2019 + 2020 fully judged subpools, relevance = grade >= 2",
                            "dl_zero": "zero-relevant DL pools: the right answer is to return nothing",
@@ -469,6 +502,26 @@ def _decisions_md(ev: dict, name: str) -> str:
         L += ["", f"Routing on DL: single answer {f(r.get('share_single_answer'), 2)}, return a set "
                   f"{f(r.get('share_return_set'), 2)}, abstain {f(r.get('share_abstain'), 2)}; on zero-relevant pools "
                   f"it abstains {f(z.get('route', {}).get('share_abstain'), 2)} of the time."]
+    ap = ev.get("applications", {})
+    if ap:
+        m = lambda g, k_, d=3: f(ap.get(g, {}).get(k_, {}).get("mean"), d)
+        q = lambda g, k_: ap.get(g, {}).get(k_, {}).get("queries", 0)
+        L += ["", "## Application outputs against the labels (first page = top 10 of the final ranking)", "",
+              "| Output | predicted | realized |", "|---|---|---|"]
+        for g, lab in (("dl", "DL"), ("dl_zero", "DL zero-relevant"), ("dev", "dev")):
+            if g not in ap:
+                continue
+            L.append(f"| {lab}: first page has no relevant result (abandonment) | {m(g, 'p_abandon_predicted')} | "
+                     f"{m(g, 'abandon_actual')} |")
+            L.append(f"| {lab}: results read until the first relevant (cascade user) | {m(g, 'read_predicted', 2)} | "
+                     f"{m(g, 'read_actual', 2)} |")
+            L.append(f"| {lab}: fall through to the next tier — rate / right when flagged ({q(g, 'fall_through_right')}) "
+                     f"/ first page has a relevant result when kept | {m(g, 'fall_through', 2)} | "
+                     f"{m(g, 'fall_through_right', 2)} / {m(g, 'kept_right', 2)} |")
+            L.append(f"| {lab}: rerank depth for 90% of expected relevant (mean of {m(g, 'candidates', 0)} "
+                     f"candidates) — relevant passages covered | {m(g, 'depth90', 1)} | {m(g, 'depth90_coverage')} |")
+            L.append(f"| {lab}: cacheable pages — F1 when cached / not cached | {m(g, 'cacheable', 2)} | "
+                     f"{m(g, 'f1_cached')} / {m(g, 'f1_not_cached')} |")
     return "\n".join(L) + "\n"
 
 
@@ -595,6 +648,15 @@ CONTEXT_WORDS = (256, 512)          # context budgets for retrieval-augmented ge
 MIN_GAIN = 0.01                     # a context passage must add >= this many expected distinct relevant passages
 LAM_DEFAULT = 0.5                   # lam of the diversified decision when the request leaves diversity at 0
 SHOWN = 20                          # ids listed per ranking (every passage carries its position in each ranking)
+# application outputs (CS 6913 lectures: cascades and tiering L1/L6/L9, result caching and snippets L3, user and click
+# models L7)
+SERP = 10                           # results on the first result page
+CASCADE_MASS = (0.90, 0.99)         # share of the expected relevant passages the reranking depth must cover
+FALL_THROUGH = 0.5                  # fall through to the next tier when P(a relevant passage in the top 10) < this
+CACHE_MARGIN = 0.05                 # cache the page when the chosen cut-off wins expected F1 by >= this
+SWITCH_GAP = 0.05                   # adjacent results closer than this in P(relevant): position-switch test pair
+FIND_K = (1, 2, 3)                  # user wants k relevant results (search length)
+SNIPPET_WORDS = 30                  # query-dependent snippet window (words)
 
 
 def _entropy_bits(p):
@@ -651,6 +713,96 @@ def _context(p, S, words, budget: int, order) -> list:
         taken[j], left = True, left - words[j]
         cover *= 1.0 - p[j] * S[:, j]
     return [int(i) for i in order if taken[i]]
+
+
+def _snippet(text: str, qterms: dict, width: int = SNIPPET_WORDS) -> str:
+    """Query-dependent snippet (lecture 3): the window of `width` words, starting 3 words before a query term, holding
+    the most query-term weight (idf of each distinct term counted once; ties: the earliest), ellipses where cut."""
+    words = (text or "").split()
+    if len(words) <= width:
+        return " ".join(words)
+    from rerank.q.diversity import TOKEN
+    toks = [set(TOKEN.findall(w.lower())) for w in words]
+    hits = [j for j, t in enumerate(toks) if t & qterms.keys()]
+    best, at = -1.0, 0
+    for i in sorted({min(max(0, j - 3), len(words) - width) for j in hits}) or [0]:   # start just before a match
+        seen = set().union(*toks[i:i + width])
+        sc = sum(wt for t, wt in qterms.items() if t in seen)
+        if sc > best + 1e-12:
+            best, at = sc, i
+    return ("… " if at else "") + " ".join(words[at:at + width]) + (" …" if at + width < len(words) else "")
+
+
+def _applications(p, b, a, u, order, U, k, hit, first, query=None, texts=None) -> tuple[dict, dict]:
+    """Search-engine application outputs from the same calibrated probabilities (CS 6913 lectures 1, 3, 6, 7, 9), and
+    per-passage snippets. Returns (block, snippet by passage index)."""
+    n = len(p)
+    s = a / max(u, 1e-300)                                       # hurdle: P(event within C >= 1) = a/u * P_b(event)
+    top = min(SERP, n)
+
+    def p_hit(sel):
+        return float(s * (1.0 - np.prod(1.0 - b[np.asarray(sel, dtype=int)]))) if len(sel) else 0.0
+
+    ec = float(p.sum())
+    cum_in = np.cumsum(p)                                        # along the input (first-stage) order
+    depth = {f"{c:.2f}": (int(np.searchsorted(cum_in, c * ec - 1e-12) + 1) if ec > 0 else 0) for c in CASCADE_MASS}
+    inp = np.arange(n)
+    cascade = {"rule": "how deep the reranker had to go in the first-stage order to cover this share of the expected "
+                       "relevant passages (a cascade can stop there)",
+               "rerank_depth": depth,
+               "p_hit_top10": {"first_stage": p_hit(inp[:top]), "reranked": p_hit(order[:top])},
+               "expected_precision_at_10": {"first_stage": float(p[inp[:top]].mean()),
+                                            "reranked": float(p[order[:top]].mean())}}
+    h10 = float(hit[top - 1])
+    tier = {"fall_through": h10 < FALL_THROUGH, "p_hit_top10": h10,
+            "rule": f"send the query to the next index tier (or retrieve more candidates) when P(a relevant passage in "
+                    f"the top {SERP}) < {FALL_THROUGH:g}"}
+    others = np.delete(U, k)
+    margin = float(U[k] - others.max()) if len(others) else float(U[k])
+    cache = {"cacheable": margin >= CACHE_MARGIN, "decision_margin": margin,
+             "rule": f"cache the result page when its cut-off beats every other cut-off by >= {CACHE_MARGIN:g} expected "
+                     f"F1 (a small change in the scores would not change the page)"}
+    # cascade user model: the user reads the first page top-down and stops once k relevant results are found
+    bo = b[order[:top]]
+    dist = np.zeros(max(FIND_K) + 1)
+    dist[0] = 1.0                                                # P_b(c relevant among the results read so far)
+    exam = {}
+    found = {kk: np.zeros(top) for kk in FIND_K}
+    for i in range(top):
+        for kk in FIND_K:
+            found[kk][i] = s * bo[i] * dist[kk - 1]              # the kk-th relevant result is at rank i + 1
+        nd = dist * (1 - bo[i])
+        nd[1:] += dist[:-1] * bo[i]
+        dist = nd
+    for kk in FIND_K:
+        f_ = found[kk]
+        exam[str(kk)] = {"expected_results_read": float(np.dot(np.arange(1, top + 1), f_) + top * (1 - f_.sum())),
+                         "p_found_on_first_page": float(f_.sum())}
+    p_ord = p[order[:top]]
+    pairs = [[int(i + 1), int(i + 2)] for i in range(top - 1) if abs(p_ord[i] - p_ord[i + 1]) < SWITCH_GAP]
+    shape = "none" if a < 0.5 else ("single" if first[0] >= 0.5 and ec < 1.5 else "multiple")
+    user = {"model": "cascade: the user reads the first page top-down and stops at the k-th relevant result",
+            "p_click_at": [float(x) for x in first[:top]],
+            "p_abandon_first_page": 1.0 - h10,
+            "find_k": exam,
+            "position_test_pairs": pairs,
+            "position_test_rule": f"adjacent results whose P(relevant) differs by < {SWITCH_GAP:g}: candidates for a "
+                                  f"bucket test that switches them (position bias, lecture 7)",
+            "answer_shape": shape,
+            "answer_shape_rule": "single: one result is likely the answer (as for navigational queries); multiple: "
+                                 "several relevant results expected; none: likely no relevant result. From the "
+                                 "probabilities, not a query-intent classifier"}
+    block = {"cascade": cascade, "tiering": tier, "caching": cache, "user_model": user}
+    snip = {}
+    if texts is not None and query:
+        from rerank.q.diversity import TOKEN
+        docs = [set(TOKEN.findall((t or "").lower())) for t in texts]
+        qt = set(TOKEN.findall(query.lower()))
+        qterms = {t: float(np.log((n + 1) / (1 + sum(t in d for d in docs))) + 1.0) for t in qt}
+        snip = {i: _snippet(texts[i], qterms) for i in range(n)}
+        block["snippets"] = {"rule": f"the {SNIPPET_WORDS}-word window with the most query-term weight (idf in the "
+                                     f"pool), per passage"}
+    return block, snip
 
 
 def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, model: str = "", query=None,
@@ -857,6 +1009,7 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         "layout_hints": [h for h, on in (("direct_answer", act == "single_answer"), ("no_results", act == "abstain"),
                                          ("collapse_near_duplicates", bool(dup_ret))) if on],
     }
+    apps, snip = _applications(p, b, a, u, order, U, k, hit, first, query=query, texts=texts)
     by = {}
     for nm, e in dec.items():
         for x in e["returned"]:
@@ -872,6 +1025,8 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
                "uncertainty_bits": float(ent[i]), "p_first_relevant": first_of[i], "returned": str(ids[i]) in main,
                "three_way": "accept" if p[i] >= 1 - DEFER else ("reject" if p[i] <= DEFER else "defer"),
                "selected_by": by.get(str(ids[i]), [])}
+        if i in snip:
+            row["snippet"] = snip[i]
         if members is not None:
             row["p_relevant_ensemble_std"] = float(sd[i])
         if div is not None:
@@ -913,6 +1068,7 @@ def report(z, set_logit, r, r_eff, ids, hurdle: bool, calib: dict, glog=None, mo
         "decision": {"policy": "maximise expected F1 (at most 10 results)", "k": k, "abstain": k == 0,
                      "returned": [str(ids[i]) for i in order[:k]], "expected_f1": float(U[k]), "confidence": confidence},
         "decisions": dec,
+        "applications": apps,
         "passages": rows,
     }
 
