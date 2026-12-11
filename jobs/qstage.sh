@@ -3,8 +3,8 @@
 #   bash jobs/qstage.sh heads <backbone|all> [qtrain58]   labels-only heads: 5 arms (attn_hurdle, attn_indep,
 #            ffn_hurdle, attn_hurdle_b2, attn_hurdle_score) x 5 seeds x 2 lrs, selected on seldev -> out/q1-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh teach [splits]             Laya + Laya Typed teachers (default: qtrain calib seldev) -> out/qt-<teacher>
-#   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen, distillation, RLCD + continuations; the decision head
-#            taught by Laya and, separately, by the other rerankers, each vs a matched continuation -> out/q2-<backbone>[-qtrain58]
+#   bash jobs/qstage.sh ext <backbone> [qtrain58]  teacher screen; Laya (and, separately, the other rerankers) teach
+#            decision behaviour (abstain, how many, where to cut); RLCD; each vs a matched continuation -> out/q2-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh apply <backbone>           every trained head on transfer / dense / hybrid pools, depth 20/50,
 #            shuffles, head cost -> out/q3-<backbone>   (needs qcache.sh <backbone> extra)
 #   bash jobs/qstage.sh retrain <backbone|all> [qtrain58]  heads again with trainer v2 (the v1 heads went NaN within ~100

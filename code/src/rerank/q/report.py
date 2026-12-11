@@ -13,14 +13,13 @@ A2 feature ablation, attn_hurdle vs attn_hurdle_score (scores only, Choppy-style
 A3 candidate awareness for the independent arm, attn_indep vs ffn_indep on the T1 metric (added after the hurdle arms
 failed to improve on their initialisation; reported as exploratory); A4 decision loss, attn_indep_dec vs attn_indep on the
 T2 metric (Choppy-style expected-F1 training, Bahri et al. 2020); A5 attn_rank_rcr vs attn_rank on the T1 metric
-(regression-compatible listwise loss, Bai et al. 2023; their ranking is compared in the ranker tables); A6 calibration teaching
-of the decision head, distill_dec vs cont_dec on the T2 metric (Laya teachers, the same targets as the attn_hurdle
-distillation, vs a matched continuation); A7 head scaling,
+(regression-compatible listwise loss, Bai et al. 2023; their ranking is compared in the ranker tables); A6 Laya teaching the decision
+head how a decision model behaves (answer or abstain, how many relevant, where to cut; no passage-level targets),
+distill_dec vs cont_dec on the T2 metric, and A15 on the error of its expected relevant count (DL subpools); A7 head scaling,
 attn_indep_dec_xl vs attn_indep_dec on the T2 metric; A8 / A9 deep ensemble (every labels seed, logits averaged;
 Lakshminarayanan et al. 2017, Ovadia et al. 2019) vs the seed-averaged single attn_indep_dec head on the T1 / T2 metrics.
 Ensemble rows "ens<n>-<arm>" appear in every table.
-A10 the other rerankers as the decision head's teacher (distill_rr vs cont_dec, T2 metric; dense soft labels for the
-passages MS MARCO leaves unlabelled, RocketQA-style); A11 the Laya teacher vs the reranker teacher (distill_dec vs
+A10 the other rerankers teaching the same behaviour (distill_rr vs cont_dec, T2 metric); A11 the Laya teacher vs the reranker teacher (distill_dec vs
 distill_rr). A12 / A13 two-parameter recalibration of attn_indep_dec (shift + temperature fitted on calib,
 rows "<model>+scale") vs shift only, on the T1 / T2 metrics. Stacked backbones (rerank.q.stack: [h_A ; h_B ; z_B], ranking A's): S1 / S2 the stacked decision head vs
 reranker A's own (same ranking, same pools; rows "<A>/labels-attn_indep_dec-s*") on the T1 / T2 metrics.
@@ -145,6 +144,7 @@ def evaluate(ex: decide.Export, hurdle: bool, db: float, da: float, t: float | N
         judged = g >= 0
         rel = set(np.flatnonzero(y))
         r = {"k": d["k"], "a": d["a"], "conf": d["conf"], "exp_count": d["exp_count"], "n_rel": int(y.sum()),
+             "count_abs_err": abs(float(d["exp_count"]) - float(y.sum())),
              "f1_ef1": set_scores(list(d["order"][:d["k"]]), rel)["f1"],
              "f1_top10": set_scores(list(d["order"][:decide.CAP]), rel)["f1"],
              "f1_best_nonempty": set_scores(list(d["order"][:d["k_best_nonempty"]]), rel)["f1"],
@@ -471,6 +471,7 @@ def build(cfg, tag: str) -> dict:
                                           "A11_f1_laya_vs_reranker_teacher": ("distill_dec/attn_indep_dec", "distill_rr/attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A12_brier_temperature_dec": ("scale:attn_indep_dec", "attn_indep_dec", "ord", "brier_judged", -1),
                                           "A13_f1_temperature_dec": ("scale:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
+                                          "A15_count_laya_teacher_dec": ("distill_dec/attn_indep_dec", "cont_dec/attn_indep_dec", "sub", "count_abs_err", -1),
                                           "A14_f1_laya_teacher_final_head": ("distill_dec/attn_indep_dec_xl", "cont_dec/attn_indep_dec_xl", "sub", "f1_ef1", 1),
                                           "F1_brier_final_vs_raw_platt": ("ens:final", "base:raw+platt", "ord", "brier_judged", -1),
                                           "F2_f1_final_vs_raw_platt": ("ens:final", "base:raw+platt", "sub", "f1_ef1", 1),
@@ -610,12 +611,12 @@ def tables_md(res: dict, ms: dict) -> str:
         for tgt, row in e.get("conformal", {}).items():
             c = lambda sp: (f"{_f(row[sp]['coverage'],3)} / {_f(row[sp]['mean_set_size'],1)}" if sp in row else "—")
             L.append(f"| {m} | {tgt} | {c('dev')} | {c('dl19')} | {c('dl20')} |")
-    L += ["", "## Tests: T1, T2 primary (Holm); A1–A14, S1–S2 and F1–F4 secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
+    L += ["", "## Tests: T1, T2 primary (Holm); A1–A15, S1–S2 and F1–F4 secondary (labels-only heads, all seeds seed-averaged per query, DL19+DL20 pooled)", "",
           "| Test | Mean difference (a − b) | 95% CI | p | p (Holm) | queries |", "|---|---|---|---|---|---|"]
     for k, t in res["tests"].items():
         L.append(f"| {k}: {t['a']} vs {t['b']}, {t['metric']} ({t['better_if']} favours a) | {_f(t['mean'],5)} | "
                  f"[{_f(t['ci_low'],5)}, {_f(t['ci_high'],5)}] | {_f(t['p'],4)} | {_f(t.get('p_holm'),4) if 'p_holm' in t else 'secondary'} | {t['n']} |")
-    L += ["", "## Training extensions (seed-averaged; Laya teachers for attn_hurdle and for the decision head attn_indep_dec, the other rerankers as a second teacher for attn_indep_dec, each vs a matched continuation; RLCD)", "",
+    L += ["", "## Training extensions (seed-averaged; Laya teaches decision behaviour (answer or abstain, how many relevant, where to cut) to attn_hurdle and to the decision heads, the other rerankers teach the same behaviour as a second teacher, each vs a matched continuation; RLCD with label rewards)", "",
           "| Stage | seldev Brier (selection) | seldev F1 | DL19 Brier | DL20 Brier | DL19 sub F1 | DL20 sub F1 |",
           "|---|---|---|---|---|---|---|"]
     for st, r in res["extensions"].items():

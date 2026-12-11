@@ -174,10 +174,10 @@ RR_POOL = ("ettin-reranker-400m-v1-L512", "qwen3-reranker-4b-L512", "ettin-reran
 
 
 def build_reranker_teachers(cfg: Config, tags=RR_POOL, splits=("qtrain", "qtrain58", "calib", "seldev")) -> dict:
-    """The screened frozen rerankers as a second kind of teacher for the decision head, next to Laya. MS MARCO marks about
-    one relevant passage per query while many unmarked top passages are relevant (RocketQA, Qu et al. 2021), so the
-    other rerankers' calibrated probabilities fill in what the labels miss (the loss applies teacher targets only to
-    passages not labelled relevant). p_rel = sigmoid of the score standardised on calib; screen() Platt-fits it on calib
+    """The screened frozen rerankers as a second teacher of decision behaviour for the decision head, next to Laya: from
+    their calibrated probabilities (MS MARCO marks about one relevant passage per query while many unmarked ones are
+    relevant; RocketQA, Qu et al. 2021) the head learns when to abstain, how many passages are relevant and where to cut
+    (losses.behaviour_loss), never a passage-level target. p_rel = sigmoid of the score standardised on calib; screen() Platt-fits it on calib
     labels. CPU only, from work/features/<tag>/<split>/{scores.npy,pairs.tsv} of the pool (RR_POOL); splits already
     written are skipped; writes are atomic (ext jobs of several backbones run at once)."""
     done = {}

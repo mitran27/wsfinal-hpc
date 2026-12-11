@@ -4,15 +4,16 @@
 #   bash jobs/qwave.sh
 # Needs: bash jobs/q_prep.sh run once (new models). The transfer bundle comes with this repo (inputs/xbundle).
 #   existing backbones:  retrain <b> [+ qtrain58] (trainer v2: the v1 heads went NaN; 10 arms)  ->  ext <b> [+ qtrain58]
-#                         (ext: the Laya teachers teach calibration to attn_hurdle and to the decision head attn_indep_dec;
-#                          the other five screened rerankers teach the decision head as a second, separate arm; each
+#                         (ext: Laya teaches how a decision model behaves -- answer or abstain, how many passages are
+#                          relevant, where to cut -- never relevance or order, to attn_hurdle and to the decision head;
+#                          the other five screened rerankers teach the same behaviour as a second, separate arm; each
 #                          against a matched continuation; the rerankers stay the backbones)
 #                         qcache <b> extra  ->  apply <b> (after ext)
 #   new backbones bgem3, gtemb:  qcache <b>  ->  heads <b> (10 arms)  ->  ext <b>;  qcache <b> extra  ->  apply <b>
 #   stacked backbone (ettin400 + qwen4b features, ettin400's ranking):  heads stack  ->  ext stack;
 #                         apply stack after both rerankers' transfer caches. It carries the FINAL ARCHITECTURE:
 #                         stacked features -> candidate-aware set head (width 512, 2 blocks, [SET] token, no positions)
-#                         trained on labels + expected-F1 cut loss -> Laya calibration teacher -> 5-seed deep ensemble
+#                         trained on labels + expected-F1 cut loss -> Laya teaches decision behaviour -> 5-seed ensemble
 #                         -> shift (+ temperature if it wins on seldev) -> decision layer; model folder
 #                         out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens; report tests F1-F4, A14
 #   every report job also writes usable model folders (out/<job>/bundles; download: bash jobs/pack.sh bundles)

@@ -8,8 +8,14 @@ Labels-only (stage 1), losses averaged within each pool, then across pools:
     0.25 x NLL of the observed positive set under the hurdle model:  -(log a - log u + sum_{i in J+} log b_i)
 Ranker variant (attn_rank) adds W_RANK x listwise softmax cross-entropy of the judged positives over the pool,
 on the standardised residual-adjusted score r'_i.
-Distillation (stage 2) replaces the weak-negative term on rows that carry a teacher target with soft cross-entropy
-toward it (weight SOFT), keeps judged positives as hard targets, and adds RPS on grades when targets exist.
+Teaching (stage 2): Laya teaches how a decision model behaves, not what is relevant or in what order. The labels
+objective is kept unchanged (passage relevance and the ranking come from the labels and the frozen reranker); from the
+teacher's calibrated probabilities q_i (judged positives set to 1) only three decisions per pool are taught, all on
+the student's own ranking (behaviour_loss):
+    W_ANSWER x soft BCE of a toward the teacher's P(any relevant) = 1 - prod(1 - q_i)        answer or abstain
+    W_COUNT  x (log(1 + sum p_i) - log(1 + sum q_i))^2                                        how many are relevant
+    W_CUT    x KL(pi_T || pi_S), pi = softmax over k = 0..n of EF1(k) / DEC_TAU               where to cut (k = 0: abstain)
+The same objective serves the other rerankers as teachers (distill_rr).
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ WEAK, MASK_TOP, SOFT = 0.2, 3, 0.5
 W_PASS, W_SET, W_NLL, W_RPS = 1.0, 0.5, 0.25, 0.25
 W_RANK = 1.0                                                     # listwise loss of the attn_rank residual
 W_DEC, DEC_TAU = 1.0, 0.05                                       # decision loss of attn_indep_dec
+W_ANSWER, W_COUNT, W_CUT = 0.5, 0.25, 1.0                         # decision behaviour taught by a teacher
 
 
 def targets(batch: dict, threshold: int) -> dict:
@@ -67,14 +74,10 @@ def objective(out: dict, batch: dict, threshold: int, hurdle: bool, teacher: boo
     pass_terms = bce_logp(h["log_p"], h["log_1mp"], y)
     logs = {}
     loss = 0.0
-    if teacher and "t_rel" in batch:
-        tt = batch["t_rel"].float()
-        has_t = ~torch.isnan(tt) & out["valid"] & (y == 0)
-        w = torch.where(has_t, torch.zeros_like(w), w)              # no weak-negative loss where a teacher speaks
-        soft = bce_logp(h["log_p"], h["log_1mp"], torch.nan_to_num(tt))
-        loss_soft = pool_mean(soft, has_t.float() * SOFT)
-        loss = loss + W_PASS * loss_soft
-        logs["soft"] = float(loss_soft.detach())
+    if teacher and "t_rel" in batch:                             # decision behaviour only (no passage targets)
+        loss_beh, lg = behaviour_loss(h, batch["t_rel"].float(), y, out["valid"], out.get("r_eff", batch["r"]))
+        loss = loss + loss_beh
+        logs.update(lg)
     loss_pass = pool_mean(pass_terms, w)
     log_a, log_1ma = h["log_a"], h["log_1ma"]
     set_terms = -(t["y_set"] * log_a + (1 - t["y_set"]) * log_1ma)
@@ -83,15 +86,6 @@ def objective(out: dict, batch: dict, threshold: int, hurdle: bool, teacher: boo
     nll = -(h["log_a"] - h["log_u"] + (h["logb"] * y).sum(1))
     loss_nll = nll[hp].mean() if hp.any() else nll.sum() * 0
     loss = loss + W_PASS * loss_pass + W_SET * loss_set + W_NLL * loss_nll
-    if teacher and "t_grade" in batch and out.get("grade_logits") is not None:
-        q = batch["t_grade"].float()                                 # [B, N, 4], nan where none
-        has_g = ~torch.isnan(q[..., 0]) & out["valid"]
-        if has_g.any():
-            P = grade_probs(h["log_p"], out["grade_logits"])
-            rps = ((P.cumsum(-1) - torch.nan_to_num(q).cumsum(-1)) ** 2)[..., :3].sum(-1) / 3
-            loss_rps = pool_mean(rps, has_g.float())
-            loss = loss + W_RPS * loss_rps
-            logs["rps"] = float(loss_rps.detach())
     if "r_eff" in out and hp.any():                              # listwise: -log sum_{pos} softmax(s)_i, per pool
         if out.get("rcr"):                                       # RCR: on log b_i, the calibrated scores themselves
             sc = h["logb"].masked_fill(~out["valid"], float("-inf"))
@@ -129,6 +123,37 @@ def decision_loss(h: dict, y: torch.Tensor, valid: torch.Tensor, order: torch.Te
     pi = (ef1 / DEC_TAU).masked_fill(~ok, float("-inf")).softmax(1)
     per = -(pi * f1).sum(1)
     return (per * w).sum() / w.sum().clamp(min=1e-9)
+
+
+def _ef1_curve(pr: torch.Tensor, a: torch.Tensor, vs: torch.Tensor) -> torch.Tensor:
+    """[B, n+1] expected F1 of returning the top k (k = 0..n) of probabilities pr in ranking order; k = 0 scores 1 - a."""
+    k = vs.float().cumsum(1)
+    ef1 = 2 * pr.cumsum(1) / (k + pr.sum(1, keepdim=True)).clamp(min=1e-6)
+    return torch.cat([(1 - a)[:, None], ef1], 1)
+
+
+def behaviour_loss(h: dict, tq: torch.Tensor, y: torch.Tensor, valid: torch.Tensor, order: torch.Tensor) -> tuple:
+    """The teacher's decisions on each pool, on the student's ranking: answer or abstain, how many relevant, where to
+    cut. Pools where some passage has no teacher value are left out."""
+    has = (~torch.isnan(tq) | ~valid).all(1) & valid.any(1)
+    if not has.any():
+        z = h["log_p"].sum() * 0
+        return z, {}
+    q = torch.maximum(torch.nan_to_num(tq), y).clamp(0.0, 1 - 1e-6) * valid      # judged positives are relevant
+    idx = order.masked_fill(~valid, float("-inf")).argsort(1, descending=True)
+    vs = valid.gather(1, idx)
+    p = h["log_p"].exp() * valid
+    a_t = -torch.expm1(torch.log1p(-q).sum(1))                       # teacher P(any relevant)
+    l_answer = -(a_t * h["log_a"] + (1 - a_t) * h["log_1ma"])
+    l_count = (torch.log1p(p.sum(1)) - torch.log1p(q.sum(1))) ** 2
+    ok = torch.cat([torch.ones_like(vs[:, :1]), vs], 1)
+    lt = (_ef1_curve(q.gather(1, idx), a_t, vs) / DEC_TAU).masked_fill(~ok, -1e4).log_softmax(1)
+    ls = (_ef1_curve(p.gather(1, idx), h["log_a"].exp(), vs) / DEC_TAU).masked_fill(~ok, -1e4).log_softmax(1)
+    l_cut = (lt.exp() * (lt - ls)).sum(1)                             # KL(teacher cut || student cut)
+    m = has
+    loss = (W_ANSWER * l_answer[m] + W_COUNT * l_count[m] + W_CUT * l_cut[m]).mean()
+    return loss, {"t_answer": float(l_answer[m].mean().detach()), "t_count": float(l_count[m].mean().detach()),
+                  "t_cut": float(l_cut[m].mean().detach())}
 
 
 def brier_terms(h: dict, t: dict, valid: torch.Tensor) -> torch.Tensor:

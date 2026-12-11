@@ -16,7 +16,7 @@ recall budgets, guaranteed-coverage sets), whether or not the head beats a globa
   per passage  rank (frozen and, for ranker heads, the head's), raw and adjusted score, P(relevant), the independent
                P(relevant) b_i before the set factor, a Venn-Abers interval [p0, p1] and its point estimate (Vovk & Petej
                2014), uncertainty (entropy, bits), returned / in-threshold / in-conformal / in-recall-controlled flags,
-               grade distribution (heads distilled from graded teachers only), P(first relevant passage is this one),
+               P(first relevant passage is this one),
                spread of P(relevant) across the ensemble's heads (model uncertainty)
   per query    P(any relevant passage), expected number of relevant passages and its distribution, expected
                precision / recall at 1, 3, 5, 10, P(a relevant passage in the top k) and the smallest k reaching 90% /
@@ -319,7 +319,7 @@ class LayaRankerQ:
         self.hurdle = bool(self.info["head"]["hurdle"])
         self.ranker = self.head.rank_out is not None
         h = self.info["head"]
-        self.graded = h.get("stage") in ("distill", "distill_dec") or str(h.get("start", "")).startswith("distill")
+        self.graded = bool(h.get("grade_targets"))     # teachers teach decision behaviour, not grades: no grade output
         b = self.info["backbone"]
         self.stack = b if "stack" in b else None
         self.bbs = [BackboneConfig(**x) for x in b["parts"]] if self.stack else [BackboneConfig(**b)]

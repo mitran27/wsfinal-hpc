@@ -23,7 +23,7 @@ from torch.nn import functional as F
 from rerank.config import Config
 from rerank.q import decide
 from rerank.q.head import DECISION, INDEP, QHead, hurdle_terms
-from rerank.q.losses import SOFT, brier_terms, objective, targets
+from rerank.q.losses import brier_terms, objective, targets
 from rerank.q.store import Cache, Pool, TrainSampler, write_json
 
 SEEDS = (13, 14, 15, 16, 17)
@@ -164,7 +164,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     best = {"key": sc0, "state": copy.deepcopy(head.state_dict()), "step": 0}
     hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10, **({"seldev_mrr10": sc0[2]} if ranker else {})}]
     log(json.dumps(hist[-1]))
-    teacher = mode in ("distill",) or (mode in ("rlcd", "rcont") and extra is not None)
+    teacher = mode == "distill"                                            # a teacher only teaches decision behaviour
     skipped = 0                                                             # non-finite steps, never applied
     for step in range(1, steps + 1):
         head.train()
@@ -172,13 +172,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
         out = head(batch["feats"], batch["r"], batch["valid"])
         loss, logs, h, t = objective(out, batch, 1, hurdle, teacher=teacher)
         if mode in ("rlcd", "rcont"):
-            y_eff, w_eff = t["y"], t["w"]
-            if extra is not None:
-                tt = batch["t_rel"].float()
-                has = ~torch.isnan(tt) & batch["valid"] & (t["y"] == 0)
-                y_eff = torch.where(has, torch.nan_to_num(tt), y_eff)
-                w_eff = torch.where(has, torch.full_like(w_eff, SOFT), w_eff)
-            tt_ = dict(t, y=y_eff, w=w_eff)
+            tt_ = t                                               # rewards from the labels only
             if mode == "rcont":                                   # deterministic proper-score continuation
                 loss = loss - brier_terms(h, tt_, batch["valid"]).mean()
             else:                                                 # RLCD: Gaussian policy on (beta, set logit)
@@ -257,15 +251,22 @@ def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict,
     write_json(out / "meta.json", meta)
 
 
-def _finished(cfg: Config, tag: str, mt: str, caches: dict) -> dict | None:
-    """Meta of a model already trained and exported by an earlier (interrupted) run of the same stage, else None."""
+TEACH = "decision-behaviour"    # what a teacher teaches (losses.behaviour_loss); heads taught otherwise are retrained
+
+
+def _finished(cfg: Config, tag: str, mt: str, caches: dict, teach: str | None = None) -> dict | None:
+    """Meta of a model already trained and exported by an earlier (interrupted) run of the same stage, else None.
+    teach: the model must have been taught that way (teacher-taught heads and heads started from them)."""
     d = qdir(cfg, tag) / mt
     need = [d / "meta.json", d / "head.pt"] + [d / f"{s}.npz" for s in caches if s != "qtrain"]
     if all(f.exists() for f in need):
         meta = json.loads((d / "meta.json").read_text())
-        if meta.get("trainer") == TRAINER:
+        if meta.get("trainer") == TRAINER and (teach is None or meta.get("teach") == teach):
             print(f"[{tag} {mt}] already done, skipping (resume)", flush=True)
             return meta
+        if meta.get("trainer") == TRAINER:
+            print(f"[{tag} {mt}] taught the old way ({meta.get('teach', 'passage targets')}), retraining", flush=True)
+            return None
         print(f"[{tag} {mt}] written by trainer v{meta.get('trainer', 1)}, retraining with v{TRAINER}", flush=True)
     return None
 
@@ -339,8 +340,8 @@ def _gate(new: list[dict], base: list[dict], tol_brier: float = 0.0005, tol_f1: 
 
 
 def stage_extensions(cfg: Config, tag: str, device) -> dict:
-    """Distillation vs continuation, then RLCD vs continuation, all from labels-attn_hurdle per seed; then the same
-    Laya-teacher distillation vs continuation for the decision head (labels-attn_indep_dec)."""
+    """Laya teaching decision behaviour (losses.behaviour_loss) vs continuation, then RLCD (rewards from the labels) vs
+    continuation, all from labels-attn_hurdle per seed; then the same teaching vs continuation for the decision head."""
     from rerank.q import teachers as T
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
@@ -354,7 +355,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
     metas = {"distill": [], "cont": []}
     for seed in SEEDS:
         for mode in (["distill"] if extra is not None else []) + ["cont"]:
-            done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
+            done = _finished(cfg, tag, f"{mode}-s{seed}", caches, TEACH if mode == "distill" else None)
             if done is not None:
                 metas[mode].append(done)
                 continue
@@ -365,6 +366,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             mt = f"{mode}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
                     "stage": mode, "start": f"labels-attn_hurdle-s{seed}", "teachers": report["teachers"],
+                    **({"teach": TEACH} if mode == "distill" else {}),
                     **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
@@ -375,7 +377,7 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
     metas.update(rlcd=[], rcont=[])
     for seed in SEEDS:
         for mode in ("rlcd", "rcont"):
-            done = _finished(cfg, tag, f"{mode}-s{seed}", caches)
+            done = _finished(cfg, tag, f"{mode}-s{seed}", caches, TEACH if start == "distill" else None)
             if done is not None and done.get("start") == (f"distill-s{seed}" if start == "distill" else f"labels-attn_hurdle-s{seed}"):
                 metas[mode].append(done)
                 continue
@@ -384,12 +386,12 @@ def stage_extensions(cfg: Config, tag: str, device) -> dict:
             ref = copy.deepcopy(head).eval()
             for p in ref.parameters():
                 p.requires_grad_(False)
-            ex = extra if start == "distill" else None
-            res = run(head, tr, caches["seldev"], device, mode, m0["lr"], seed, STEPS[mode], ex, ref=ref, calib=caches["calib"],
+            res = run(head, tr, caches["seldev"], device, mode, m0["lr"], seed, STEPS[mode], None, ref=ref, calib=caches["calib"],
                       log=lambda s: print(f"[{tag} {mode}-s{seed}] {s}", flush=True))
             mt = f"{mode}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": "attn_hurdle", "hurdle": True, "seed": seed, "lr": m0["lr"],
                     "stage": mode, "start": mt0, "sigma": SIGMA, "samples": K_SAMPLES, "kl": KL_W,
+                    **({"teach": TEACH} if start == "distill" else {}),
                     **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
             export_all(cfg, tag, mt, head, caches, device, meta)
             metas[mode].append(meta)
@@ -405,8 +407,9 @@ FINAL = "attn_indep_dec_xl"     # the final architecture's head (stacked backbon
 def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict, extra: dict | None) -> None:
     """Calibration teaching for the decision head: continue each labels-attn_indep_dec seed with a teacher, against the
     same steps without one (cont_dec, the matched control):
-      distill_dec  the eligible Laya teachers' calibrated P(relevant) and grade distribution (the attn_hurdle targets)
-      distill_rr   the other screened rerankers' calibrated P(relevant), averaged (dense soft labels, RocketQA-style)
+      distill_dec  the eligible Laya teachers' decision behaviour: answer or abstain, how many passages are relevant,
+                   where to cut the ranked list (losses.behaviour_loss; no passage-level relevance targets)
+      distill_rr   the same behaviour taught by the other screened rerankers (their calibrated probabilities, averaged)
     On a stacked backbone the final architecture's head (FINAL, width 512, 2 blocks) is also taught by Laya against its
     own continuation (folders distill_dec-xl-s*, cont_dec-xl-s*). The rerankers stay the backbones; a student never
     learns from its own reranker(s)."""
@@ -436,7 +439,7 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
             for mode in modes + ["cont_dec"]:
                 ex, want = teach.get(mode, (None, []))
                 mt = f"{mode}{suf}-s{seed}"
-                done = _finished(cfg, tag, mt, caches)
+                done = _finished(cfg, tag, mt, caches, TEACH if ex is not None else None)
                 if done is not None and done.get("teachers", []) == want:
                     metas[mode].append(done)
                     continue
@@ -446,6 +449,7 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
                           log=lambda s, mt=mt: print(f"[{tag} {mt}] {s}", flush=True))
                 meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": False, "seed": seed,
                         "lr": m0["lr"], "stage": mode, "start": mt0, "teachers": want,
+                        **({"teach": TEACH} if ex is not None else {}),
                         **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
                 export_all(cfg, tag, mt, head, caches, device, meta)
                 metas[mode].append(meta)
