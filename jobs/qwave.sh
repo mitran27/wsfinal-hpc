@@ -77,8 +77,8 @@ p4() {
   AFTER=$(jid q2-stack2) go q3-stack2 bash jobs/qstage.sh apply stack2 > /dev/null
 }
 probe() {  # 15-minute CPU-only job: container, PyTorch threads, memory, feature files readable from a CPU node
-  local o; o=$(cpu_opts 48) || { echo "no CPU partition this account may use; run: sinfo -s  and paste it"; return 1; }
-  sbatch -J qprobe-cpu -A cs_gy_6643-2026fa $o --time=0:15:00 --output=$W/logs/%x_%j.out --wrap "source $R/jobs/env.sh
+  local o; o=$(cpu_opts 16 0:15:00) || { echo "no CPU partition this account may use (reasons above); paste this and: sinfo -s"; return 1; }
+  sbatch -J qprobe-cpu -A cs_gy_6643-2026fa $o --output=$W/logs/%x_%j.out --wrap "source $R/jobs/env.sh
     echo node \$(hostname) cores \$(nproc) mem \$(free -g | awk '/Mem/{print \$2}') GB
     OMP_NUM_THREADS=\${SLURM_CPUS_PER_TASK} RERANK_DEVICE=cpu py -c 'import torch, numpy as np, glob; print(\"torch\", torch.__version__, \"threads\", torch.get_num_threads(), \"cuda\", torch.cuda.is_available()); f = sorted(glob.glob(\"$W/work/features/*/seldev/vectors.npy\"))[0]; print(f, np.load(f, mmap_mode=\"r\").shape)' && echo PROBE OK || echo PROBE FAILED" && echo "probe submitted with $o; in ~5 min:  tail -n 5 \$(ls -t $W/logs/qprobe-cpu_*.out | head -1)"
 }

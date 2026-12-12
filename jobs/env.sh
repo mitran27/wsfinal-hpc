@@ -14,17 +14,27 @@ rerank() { py -s -m rerank --config $W/configs/pilot.toml "$@"; }
 
 # Jobs that only read cached features (heads, teaching, transfer, reports) run on CPU nodes: the cluster cancels jobs
 # that hold an A100 at low utilisation (~2 h; NYU low-GPU-utilisation policy), which our small heads always were.
-cpu_opts() {  # mem_gb -> "-p <partition> -c <cores> --mem=<GB>G": CPU_PART if set, else the first CPU-only partition
-  # (no GRES) with enough memory that accepts this account (sbatch --test-only); cached for this shell in $CPU_OPTS
-  [ -n "$CPU_OPTS" ] && [ "${CPU_OPTS##*--mem=}" = "$1G" ] && { echo "$CPU_OPTS"; return; }
-  local p c m
+secs() {  # Slurm time (M, M:S, H:M:S, D-H, D-H:M, D-H:M:S) -> seconds
+  local s=$1 d=0 a b c; [[ $s == *-* ]] && { d=${s%%-*}; s=${s#*-}; }
+  IFS=: read -r a b c <<< "$s"
+  if [ $d -gt 0 ] && [ -z "$b" ]; then echo $(( d*86400 + 10#$a*3600 ))
+  elif [ -z "$b" ]; then echo $(( 10#$a*60 )); elif [ -z "$c" ]; then echo $(( d*86400 + 10#$a*60 + 10#$b ))
+  else echo $(( d*86400 + 10#$a*3600 + 10#$b*60 + 10#$c )); fi; }
+cpu_opts() {  # mem_gb [time] -> "-p <partition> -c <cores> --mem=<GB>G --time=<T>" for a CPU job
+  # CPU_PART if set, else every partition without GRES; the first with nodes of >= mem_gb + 2 GB that accepts this
+  # account (sbatch --test-only) wins. The time is capped at the partition's limit (jobs resume when resubmitted).
+  # Why each partition was skipped goes to stderr.
+  local want=$1 t=${2:-20:00:00} p c m l tt err
   for p in ${CPU_PART:-$(sinfo -h -o '%P %G' | awk '$2 ~ /null/ {gsub(/\*/, "", $1); print $1}' | sort -u)}; do
     c=$(sinfo -h -p $p -o '%c' | sort -n | tail -1); m=$(sinfo -h -p $p -o '%m' | sort -n | tail -1)
-    [ -n "$c" ] && [ -n "$m" ] || continue
-    [ $(( m / 1024 )) -ge $(( $1 + 4 )) ] || continue
-    c=$(( c > 32 ? 32 : c ))
-    sbatch --test-only -A cs_gy_6643-2026fa -p $p -c $c --mem=$1G --time=20:00:00 --wrap=true > /dev/null 2>&1 || continue
-    CPU_OPTS="-p $p -c $c --mem=$1G"; echo "$CPU_OPTS"; return
+    l=$(sinfo -h -p $p -o '%l' | head -1)
+    [ -n "$c" ] && [ -n "$m" ] || { echo "  cpu_opts: $p: no nodes listed" >&2; continue; }
+    [ $(( ${m%%+*} / 1024 )) -ge $(( want + 2 )) ] || { echo "  cpu_opts: $p: nodes have $(( ${m%%+*} / 1024 )) GB < $want GB" >&2; continue; }
+    c=$(( ${c%%+*} > 32 ? 32 : ${c%%+*} )); tt=$t
+    case $l in infinite|UNLIMITED|"") ;; *) [ $(secs $l) -lt $(secs $t) ] && tt=$l ;; esac
+    err=$(sbatch --test-only -A cs_gy_6643-2026fa -p $p -c $c --mem=${want}G --time=$tt --wrap=true 2>&1) \
+      || { echo "  cpu_opts: $p: $(echo "$err" | tail -1)" >&2; continue; }
+    echo "-p $p -c $c --mem=${want}G --time=$tt"; return
   done
   return 1
 }
