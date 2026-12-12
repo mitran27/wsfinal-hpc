@@ -19,6 +19,8 @@ distill_dec vs cont_dec on the T2 metric, and A15 on the error of its expected r
 attn_indep_dec_xl vs attn_indep_dec on the T2 metric; A8 / A9 deep ensemble (every labels seed, logits averaged;
 Lakshminarayanan et al. 2017, Ovadia et al. 2019) vs the seed-averaged single attn_indep_dec head on the T1 / T2 metrics.
 Ensemble rows "ens<n>-<arm>" appear in every table.
+A16 / A17 the anchored head (attn_anchor_dec: 64-wide bottleneck, pool-shape inputs, L2 anchor to the Platt start;
+added after phase 1 showed every head drifting away from its Platt start) vs attn_indep_dec on the T2 / T1 metrics.
 A10 the other rerankers teaching the same behaviour (distill_rr vs cont_dec, T2 metric); A11 the Laya teacher vs the reranker teacher (distill_dec vs
 distill_rr). A12 / A13 two-parameter recalibration of attn_indep_dec (shift + temperature fitted on calib,
 rows "<model>+scale") vs shift only, on the T1 / T2 metrics. Stacked backbones (rerank.q.stack: [h_A ; h_B ; z_B], ranking A's): S1 / S2 the stacked decision head vs
@@ -46,11 +48,11 @@ from rerank.q import decide
 
 B_BOOT, B_PERM = 10000, 10000
 ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_hurdle_b2", "attn_hurdle_score",
-        "attn_rank", "attn_rank_rcr")
+        "attn_rank", "attn_rank_rcr", "attn_anchor_dec")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
 FINAL = "attn_indep_dec_xl"        # the final architecture's head (stacked backbone, Laya-taught, seed ensemble)
 SCALED = ("attn_indep_dec",)       # arms also evaluated with a fitted temperature (tests A12, A13)
-ENSEMBLE = ("attn_hurdle", "attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr")   # rows "ens<n>-<arm>"
+ENSEMBLE = ("attn_hurdle", "attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr", "attn_anchor_dec")   # rows "ens<n>-<arm>"
 
 
 def auroc(scores, labels) -> float:
@@ -624,7 +626,9 @@ def build(cfg, tag: str) -> dict:
                                           "F4_f1_final_vs_simplest_head": ("ens:final", "primary:attn_indep_dec", "sub", "f1_ef1", 1),
                                           "S1_brier_stacked_vs_own": ("labels/attn_indep_dec", "primary:attn_indep_dec", "ord", "brier_judged", -1),
                                           "S2_f1_stacked_vs_own": ("labels/attn_indep_dec", "primary:attn_indep_dec", "sub", "f1_ef1", 1),
-                                          "A9_f1_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1)}.items():
+                                          "A9_f1_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
+                                          "A16_f1_anchored_head": ("attn_anchor_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
+                                          "A17_brier_anchored_head": ("attn_anchor_dec", "attn_indep_dec", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})

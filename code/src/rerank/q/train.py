@@ -22,12 +22,14 @@ from torch.nn import functional as F
 
 from rerank.config import Config
 from rerank.q import decide
-from rerank.q.head import DECISION, INDEP, QHead, hurdle_terms
+from rerank.q.head import ANCHOR, DECISION, INDEP, QHead, anchor_penalty, hurdle_terms
 from rerank.q.losses import brier_terms, objective, targets
 from rerank.q.store import Cache, Pool, TrainSampler, write_json
 
 SEEDS = (13, 14, 15, 16, 17)
 LRS = (1e-4, 3e-4)
+W_ANCHORS = (0.1, 1.0)          # attn_anchor_dec: strengths of the L2 pull back to the Platt start, chosen on seldev
+W_ANCHOR = W_ANCHORS[-1]        # used when a run is not part of the sweep (continuations)
 STEPS = {"labels": 3000, "distill": 2000, "cont": 2000, "rlcd": 1000, "rcont": 1000}
 EVAL_AT = {50, 100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000}   # dense early: CPU preflight overfit after ~100 steps
 EVAL_EVERY = 0                                    # > 0 replaces EVAL_AT with a fixed interval (smoke runs)
@@ -173,6 +175,10 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
         batch = train.batch(sampler.pools(QUERIES_PER_STEP), device, extra)
         out = head(batch["feats"], batch["r"], batch["valid"])
         loss, logs, h, t = objective(out, batch, 1, hurdle, teacher=teacher)
+        if getattr(head, "variant", "") in ANCHOR:
+            pen = anchor_penalty(head)
+            loss = loss + getattr(head, "w_anchor", W_ANCHOR) * pen
+            logs["anchor"] = float(pen.detach())
         if mode in ("rlcd", "rcont"):
             tt_ = t                                               # rewards from the labels only
             if mode == "rcont":                                   # deterministic proper-score continuation
@@ -287,7 +293,7 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
 
 # ---------------------------------------------------------------- stages
 def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr", "attn_hurdle_b2",
-                                                         "attn_hurdle_score", "attn_rank")) -> dict:
+                                                         "attn_hurdle_score", "attn_rank", "attn_anchor_dec")) -> dict:
     caches = load_caches(cfg, tag, device)
     tr = caches["qtrain"]
     a0, b0 = global_platt(tr)
@@ -302,10 +308,14 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
                 summary[done["model"]] = done
                 continue
             best = None
-            for lr in LRS:
+            for lr, wa in [(lr, wa) for lr in LRS for wa in (W_ANCHORS if v in ANCHOR else (None,))]:
                 head = new_head(tr, v, seed, init).to(device)
+                if wa is not None:
+                    head.w_anchor = wa
                 res = run(head, tr, caches["seldev"], device, "labels", lr, seed, STEPS["labels"], calib=caches["calib"],
-                          log=lambda s: print(f"[{tag} labels-{v}-s{seed} lr={lr}] {s}", flush=True))
+                          log=lambda s: print(f"[{tag} labels-{v}-s{seed} lr={lr}{'' if wa is None else f' anchor={wa}'}] {s}",
+                                              flush=True))
+                res["w_anchor"] = wa
                 key = ((-round(res["seldev_mrr10"], 6), round(res["seldev_brier"], 6)) if "seldev_mrr10" in res
                        else (-round(res["seldev_f1"], 6), round(res["seldev_brier"], 6)) if v in DECISION
                        else (round(res["seldev_brier"], 6), -res["seldev_f1"]))
@@ -316,7 +326,8 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
             head.load_state_dict(state)
             mt = f"labels-{v}-s{seed}"
             meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": v not in INDEP, "seed": seed, "lr": lr,
-                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "seldev_mrr10", "nonfinite_steps") if k in res}}
+                    "stage": "labels", **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "seldev_mrr10", "nonfinite_steps") if k in res},
+                    **({"w_anchor": res["w_anchor"]} if res.get("w_anchor") is not None else {})}
             export_all(cfg, tag, mt, head, caches, device, meta)
             write_json(qdir(cfg, tag) / mt / "history.json", res["history"])
             summary[mt] = meta

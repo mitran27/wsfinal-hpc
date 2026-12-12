@@ -24,6 +24,10 @@ Variants
 - attn_hurdle_b2  depth ablation: attn_hurdle with two candidate-attention blocks (Pobrotyn et al. 2020 cut 4 -> 2
                blocks for re-ranking because of overfitting; our Sprint 2b depth screen found +0.0006)
 
+- attn_anchor_dec  attn_indep_dec built against the phase-1 overfitting: a 64-wide bottleneck (2 heads, FFN 256), pool-
+               shape inputs per passage (rank fraction, standardised gap to the next score, Choppy-style) and an L2
+               anchor pulling the pool outputs back to the Platt start (weights 0, bias = init): every correction of
+               the Platt fit has to pay for itself on the training loss
 - attn_rank    candidate-aware RANKER: attn_hurdle plus a per-passage residual on the reranker score,
                r'_i = r_i + r_std * w . o_i (zero-initialised, so training starts at the frozen ranking), trained with
                an extra listwise softmax loss and selected on seldev MRR@10. The hurdle uses r'_i, so its calibrated
@@ -42,14 +46,15 @@ from torch.nn import functional as F
 from rerank.models.head import CandidateBlock
 
 VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank",
-            "attn_rank_rcr", "attn_indep_dec", "attn_indep_dec_xl")
-INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl")   # no hurdle: a := u, p_i := b_i
+            "attn_rank_rcr", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")
+INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")   # no hurdle: a := u, p_i := b_i
 RCR = ("attn_rank_rcr",)        # listwise term on the head's own sigmoid probabilities (Bai et al., CIKM 2023)
-DECISION = ("attn_indep_dec", "attn_indep_dec_xl")  # + Choppy-style expected-F1 loss over cut positions (Bahri et al. 2020)
-SIZES = {"attn_indep_dec_xl": (512, 8, 2048)}               # (width, heads, ff width): the head-scaling ablation
+DECISION = ("attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")  # + Choppy-style expected-F1 loss over cut positions (Bahri et al. 2020)
+SIZES = {"attn_indep_dec_xl": (512, 8, 2048), "attn_anchor_dec": (64, 2, 256)}               # (width, heads, ff width): the head-scaling ablation
 FFN = ("ffn_hurdle", "ffn_indep")                           # no candidate attention (each passage alone)
 RANKERS = ("attn_rank", "attn_rank_rcr")                    # variants that may change the order
 BLOCKS = {"attn_hurdle_b2": 2, "attn_indep_dec_xl": 2}
+ANCHOR = ("attn_anchor_dec",)                               # pool-shape inputs + L2 anchor to the Platt start
 
 
 def softplus_inv(x: float) -> float:
@@ -78,7 +83,8 @@ class QHead(nn.Module):
         self.variant = variant
         width, heads, ff_width = SIZES.get(variant, (width, heads, ff_width))
         self.hurdle = variant not in INDEP
-        self.proj = nn.Linear(in_dim + 1, width)                 # h_i plus the standardised raw score
+        self.shape = variant in ANCHOR
+        self.proj = nn.Linear(in_dim + 1 + 2 * self.shape, width)   # h_i, standardised score (+ rank fraction, gap)
         self.block = CandidateBlock(width, heads, ff_width, dropout, attention=variant not in FFN)
         self.extra = nn.ModuleList(CandidateBlock(width, heads, ff_width, dropout, attention=True)
                                    for _ in range(BLOCKS.get(variant, 1) - 1))
@@ -94,12 +100,14 @@ class QHead(nn.Module):
             nn.init.zeros_(self.rank_out.bias)
         self.register_buffer("r_mean", torch.zeros(()))
         self.register_buffer("r_std", torch.ones(()))
+        self.register_buffer("bias0", torch.zeros(3))
 
     def init_from(self, alpha0: float, beta0: float, pool_rate: float, r_mean: float, r_std: float) -> None:
         """Start at a global Platt fit (alpha0, beta0) and the observed pool-positive rate."""
         p = min(max(pool_rate, 1e-3), 1 - 1e-3)
         with torch.no_grad():
             self.pool_out.bias.copy_(torch.tensor([softplus_inv(max(alpha0, 1e-3)), beta0, math.log(p / (1 - p))]))
+            self.bias0.copy_(self.pool_out.bias)
             self.r_mean.fill_(r_mean)
             self.r_std.fill_(max(r_std, 1e-6))
 
@@ -110,7 +118,18 @@ class QHead(nn.Module):
         rz = ((r - self.r_mean) / self.r_std).masked_fill(~valid, 0.0)
         if self.variant == "attn_hurdle_score":
             feats = torch.zeros_like(feats)
-        x = self.proj(torch.cat([feats, rz.unsqueeze(-1)], -1))
+        cols = [feats, rz.unsqueeze(-1)]
+        if self.shape:                                           # where each passage sits in its pool's score curve
+            srt = rz.masked_fill(~valid, float("-inf")).argsort(1, descending=True)
+            rank = srt.argsort(1).to(rz.dtype)                   # 0 = best
+            nv = valid.sum(1, keepdim=True).to(rz.dtype)
+            frac = (rank / (nv - 1).clamp(min=1)).masked_fill(~valid, 0.0)
+            rs = rz.masked_fill(~valid, float("-inf")).gather(1, srt)
+            nxt = torch.cat([rs[:, 1:], rs.new_full((rs.shape[0], 1), float("-inf"))], 1)
+            gap_s = torch.where(torch.isfinite(rs) & torch.isfinite(nxt), rs - nxt, torch.zeros_like(rs))
+            gap = gap_s.gather(1, rank.long()).masked_fill(~valid, 0.0)
+            cols += [frac.unsqueeze(-1), gap.unsqueeze(-1)]
+        x = self.proj(torch.cat(cols, -1))
         n = x.shape[1]
         if self.variant in FFN:
             out = self.norm(self.block(x, valid))
@@ -137,6 +156,11 @@ class QHead(nn.Module):
         if self.grade_out is not None:
             res["grade_logits"] = self.grade_out(out)
         return res
+
+
+def anchor_penalty(head: QHead) -> torch.Tensor:
+    """Squared distance of the pool outputs from the Platt start (weights 0, bias = init)."""
+    return head.pool_out.weight.pow(2).sum() + (head.pool_out.bias - head.bias0).pow(2).sum()
 
 
 def hurdle_terms(z: torch.Tensor, set_logit: torch.Tensor | None, valid: torch.Tensor) -> dict:

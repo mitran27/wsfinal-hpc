@@ -31,10 +31,10 @@ GATE = {1: ("q6-ettin400", "q6-qwen4b", "q1-stack"),       # what the next phase
         2: ("q2-ettin400", "q2-qwen4b", "q2-stack"),       # phase's other jobs may still run (the next phase waits
         3: ("q3-stack", "q3-ettin400", "q3-qwen4b"),       # for them through Slurm dependencies)
         4: tuple(PHASES[4])}
-TESTS = {1: ("T1", "T2", "A3", "A4", "A5", "A7", "A8", "A9", "A12", "A13"),
+TESTS = {1: ("T1", "T2", "A3", "A4", "A5", "A7", "A8", "A9", "A12", "A13", "A16", "A17"),
          2: ("A6", "A10", "A11", "A14", "A15", "F1", "F2", "F3", "F4", "S1", "S2", "R1", "R2"),
          3: ("F1", "F2", "F3", "F4"), 4: ()}
-MAIN = ("attn_indep", "attn_indep_dec", "attn_indep_dec_xl")    # arms that must train (not stay at their init)
+MAIN = ("attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")    # arms that must train (not stay at their init)
 NONFINITE = 30                                                 # > 1% of 3000 steps skipped in one run = unstable
 FINAL = W / "out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens/decisions_eval.json"
 
