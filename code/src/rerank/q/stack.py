@@ -23,7 +23,10 @@ import torch
 
 from rerank.config import Config
 
-STACKS = {"stack-ettin400-qwen4b": ("ettin-reranker-400m-v1-L512", "qwen3-reranker-4b-L512")}
+STACKS = {"stack-ettin400-qwen4b": ("ettin-reranker-400m-v1-L512", "qwen3-reranker-4b-L512"),
+          # added after wave 3 phase 1-2: BGE-M3 was the best single backbone for decisions (seldev F1 0.617, hurdle
+          # Brier 0.00520) while Qwen3-4B added ~nothing to Ettin in the first stack; Ettin keeps the ranking
+          "stack-ettin400-bgem3": ("ettin-reranker-400m-v1-L512", "bge-reranker-v2-m3-L512")}
 CHUNK = 65536
 SKIP = ("qtrain58",)            # stacks train on qtrain only (qtrain58 stacked would be ~42 GB of features)
 

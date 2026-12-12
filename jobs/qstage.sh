@@ -23,7 +23,7 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
                     ettin1b) echo ettin-reranker-1b-v1-L512;; qwen06) echo qwen3-reranker-0.6b-L512;;
                     qwen4b) echo qwen3-reranker-4b-L512;; qwen8b) echo qwen3-reranker-8b-L512;;
                     bgem3) echo bge-reranker-v2-m3-L512;; gtemb) echo gte-reranker-modernbert-base-L512;;
-                    stack) echo stack-ettin400-qwen4b;; *) return 1;; esac; }
+                    stack) echo stack-ettin400-qwen4b;; stack2) echo stack-ettin400-bgem3;; *) return 1;; esac; }
 has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
 NEED=c1949db      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)

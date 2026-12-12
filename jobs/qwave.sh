@@ -51,6 +51,7 @@ p2() {
   for b in bgem3 gtemb; do AFTER=$(jid q0-$b) go q1-$b bash jobs/qstage.sh heads $b > /dev/null; done
   for b in $OTHER bgem3 gtemb; do AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra > /dev/null; done
   for b in $OTHER bgem3 gtemb; do AFTER= go q0-$b-qtrain58 bash jobs/qcache.sh $b qtrain58 > /dev/null; done   # 58k sample
+  AFTER= go q1-stack2 bash jobs/qstage.sh heads stack2 > /dev/null        # second stack: Ettin-400m + BGE-M3 (CPU)
 }
 p3() {
   echo "== phase 3: final architecture + transfer (stack, Ettin-400m, Qwen3-4B) + teaching on the other backbones"
@@ -67,11 +68,13 @@ p3() {
   for b in bgem3 gtemb; do AFTER=$(jid q1-$b) go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
   for b in ettin400 qwen4b; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
   for b in $OTHER bgem3 gtemb; do AFTER=$(jid q0-$b-qtrain58) go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58 > /dev/null; done
+  AFTER=$(jid q1-stack2) go q2-stack2 bash jobs/qstage.sh ext stack2 > /dev/null
 }
 p4() {
   echo "== phase 4: transfer on the other backbones"
   for b in $OTHER bgem3 gtemb; do AFTER=$(dep $(jid q0-$b-extra) $(jid q2-$b)) go q3-$b bash jobs/qstage.sh apply $b > /dev/null; done
   for b in $OTHER bgem3 gtemb; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
+  AFTER=$(jid q2-stack2) go q3-stack2 bash jobs/qstage.sh apply stack2 > /dev/null
 }
 probe() {  # 15-minute CPU-only job: container, PyTorch threads, memory, feature files readable from a CPU node
   local o; o=$(cpu_opts 48) || { echo "no CPU partition this account may use; run: sinfo -s  and paste it"; return 1; }

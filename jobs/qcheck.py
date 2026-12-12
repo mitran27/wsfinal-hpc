@@ -16,17 +16,17 @@ FEAT = {"ettin400": "ettin-reranker-400m-v1-L512", "qwen4b": "qwen3-reranker-4b-
         "ettin1b": "ettin-reranker-1b-v1-L512", "ettin150": "ettin-reranker-150m-v1-L512",
         "qwen06": "qwen3-reranker-0.6b-L512", "qwen8b": "qwen3-reranker-8b-L512",
         "bgem3": "bge-reranker-v2-m3-L512", "gtemb": "gte-reranker-modernbert-base-L512",
-        "stack": "stack-ettin400-qwen4b"}
+        "stack": "stack-ettin400-qwen4b", "stack2": "stack-ettin400-bgem3"}
 OTHER = ("ettin1b", "ettin150", "qwen06", "qwen8b")
 PHASES = {
     1: ["q6-ettin400", "q6-qwen4b", "q1-stack", "q0-ettin400-extra", "q0-qwen4b-extra", "q0-bgem3", "q0-gtemb",
         "qt-laya-extra", "qt-laya-typed-extra"],
     2: ["q2-ettin400", "q2-qwen4b", "q2-stack"] + [f"q6-{b}" for b in OTHER] + ["q6-ettin400-qtrain58",
         "q6-qwen4b-qtrain58", "q1-bgem3", "q1-gtemb"] + [f"q0-{b}-extra" for b in OTHER + ("bgem3", "gtemb")]
-       + [f"q0-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
+       + [f"q0-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q1-stack2"],
     3: ["q3-stack", "q3-ettin400", "q3-qwen4b"] + [f"q2-{b}" for b in OTHER + ("bgem3", "gtemb")]
-       + ["q2-ettin400-qtrain58", "q2-qwen4b-qtrain58"] + [f"q6-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
-    4: [f"q3-{b}" for b in OTHER + ("bgem3", "gtemb")] + [f"q2-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
+       + ["q2-ettin400-qtrain58", "q2-qwen4b-qtrain58"] + [f"q6-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q2-stack2"],
+    4: [f"q3-{b}" for b in OTHER + ("bgem3", "gtemb")] + [f"q2-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q3-stack2"],
 }
 GATE = {1: ("q6-ettin400", "q6-qwen4b", "q1-stack"),       # what the next phase needs finished and healthy; the
         2: ("q2-ettin400", "q2-qwen4b", "q2-stack"),       # phase's other jobs may still run (the next phase waits

@@ -100,7 +100,12 @@ class QHead(nn.Module):
             nn.init.zeros_(self.rank_out.bias)
         self.register_buffer("r_mean", torch.zeros(()))
         self.register_buffer("r_std", torch.ones(()))
-        self.register_buffer("bias0", torch.zeros(3))
+        self.register_buffer("bias0", torch.zeros(3), persistent=False)  # Platt start (anchor); not saved, so heads
+                                                                         # written before it existed still load
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """bias0 is not part of the saved state (heads saved by an early attn_anchor_dec build carried it)."""
+        return super().load_state_dict({k: v for k, v in state_dict.items() if k != "bias0"}, strict=strict, assign=assign)
 
     def init_from(self, alpha0: float, beta0: float, pool_rate: float, r_mean: float, r_std: float) -> None:
         """Start at a global Platt fit (alpha0, beta0) and the observed pool-positive rate."""

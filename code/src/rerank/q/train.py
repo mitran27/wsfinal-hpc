@@ -152,8 +152,10 @@ def _nan_probe(head: QHead, batch: dict, out: dict, hurdle: bool, teacher: bool)
 # ---------------------------------------------------------------- one training run
 def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, seed: int, steps: int,
         extra: dict | None = None, ref: QHead | None = None, log=print, calib: Cache | None = None,
-        select: bool = True) -> dict:
-    """select=False keeps the last step (fixed-length runs compared with a matched continuation)."""
+        select: bool = True, after0: bool = False) -> dict:
+    """select=False keeps the last step (fixed-length runs compared with a matched continuation); after0 selects the
+    best step after the start (teaching and its matched continuation: the start was already selected on seldev, so
+    with the start eligible a continuation almost never beats it and the teacher's effect is never measured)."""
     torch.manual_seed(seed)
     sampler = TrainSampler(train, seed=seed)
     opt = torch.optim.AdamW([p for p in head.parameters() if p.requires_grad], lr=lr, weight_decay=WEIGHT_DECAY)
@@ -165,7 +167,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     decision = getattr(head, "variant", "") in DECISION
     key = ((lambda sc: (-round(sc[2], 6), round(sc[0], 6))) if ranker else
            (lambda sc: (-round(sc[1], 6), round(sc[0], 6))) if decision else (lambda sc: (round(sc[0], 6), -sc[1])))
-    best = {"key": sc0, "state": copy.deepcopy(head.state_dict()), "step": 0}
+    best = {"key": None if after0 else sc0, "state": copy.deepcopy(head.state_dict()), "step": 0}
     hist = [{"step": 0, "seldev_brier": br0, "seldev_f1": f10, **({"seldev_mrr10": sc0[2]} if ranker else {})}]
     log(json.dumps(hist[-1]))
     teacher = mode == "distill"                                            # a teacher only teaches decision behaviour
@@ -221,8 +223,10 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
             hist.append({"step": step, "loss": float(loss.detach()), **logs, "nonfinite_skipped": skipped, "seldev_brier": sc[0], "seldev_f1": sc[1],
                          **({"seldev_mrr10": sc[2]} if ranker else {})})
             log(json.dumps(hist[-1]))
-            if key(sc) < key(best["key"]) or not select:
+            if best["key"] is None or key(sc) < key(best["key"]) or not select:
                 best = {"key": sc, "state": copy.deepcopy(head.state_dict()), "step": step}
+    if best["key"] is None:                                                 # no evaluation after the start
+        best["key"] = sc0
     head.load_state_dict(best["state"])
     return {"seldev_brier": best["key"][0], "seldev_f1": best["key"][1], "best_step": best["step"], "history": hist,
             "nonfinite_steps": skipped,
@@ -260,6 +264,7 @@ def export_all(cfg: Config, tag: str, model_tag: str, head: QHead, caches: dict,
 
 
 TEACH = "decision-behaviour"    # what a teacher teaches (losses.behaviour_loss); heads taught otherwise are retrained
+SEL_DEC = "best step after the start"   # decision-head teaching and its control (run(after0=True)); older runs are redone
 
 
 def _finished(cfg: Config, tag: str, mt: str, caches: dict, teach: str | None = None) -> dict | None:
@@ -514,15 +519,18 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
                 ex, want = teach.get(mode, (None, []))
                 mt = f"{mode}{suf}-s{seed}"
                 done = _finished(cfg, tag, mt, caches, TEACH if ex is not None else None)
+                if done is not None and done.get("selection") != SEL_DEC:
+                    print(f"[{tag} {mt}] selected with the start eligible, retraining (best step after the start)", flush=True)
+                    done = None
                 if done is not None and done.get("teachers", []) == want:
                     metas[mode].append(done)
                     continue
                 head, m0 = _load_head(cfg, tag, mt0, tr, device)
                 res = run(head, tr, caches["seldev"], device, "distill" if ex is not None else "labels", m0["lr"], seed,
-                          STEPS["distill"], ex, calib=caches["calib"],
+                          STEPS["distill"], ex, calib=caches["calib"], after0=True,
                           log=lambda s, mt=mt: print(f"[{tag} {mt}] {s}", flush=True))
                 meta = {"backbone": tag, "model": mt, "variant": v, "hurdle": False, "seed": seed,
-                        "lr": m0["lr"], "stage": mode, "start": mt0, "teachers": want,
+                        "lr": m0["lr"], "stage": mode, "start": mt0, "teachers": want, "selection": SEL_DEC,
                         **({"teach": TEACH} if ex is not None else {}),
                         **{k: res[k] for k in ("seldev_brier", "seldev_f1", "best_step", "nonfinite_steps")}}
                 export_all(cfg, tag, mt, head, caches, device, meta)
