@@ -26,7 +26,7 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
                     stack) echo stack-ettin400-qwen4b;; *) return 1;; esac; }
 has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
-NEED=5574158      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
+NEED=c1949db      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
 submit() {  # tag time stage arg
   squeue -h -u $USER -o '%j' | grep -qx "$1" && { echo "$1: already queued"; return; }
   if [ -f $W/out/$1/job.json ] && grep -q '"rc": 0' $W/out/$1/job.json; then
