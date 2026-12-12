@@ -313,7 +313,7 @@ def cmd_qdecide(cfg, args):
                 rows = feat.by_qid[q]
                 if [feat.pids[i] for i in rows] != ids:
                     raise ValueError(f"cached rows of {q} do not match the candidate file")
-                rep = m.predict(queries[q], [passages.get(i, "") for i in ids], ids, features=(feat.vec[rows], feat.r[rows]),
+                rep = m.predict(queries[q], [passages.get(i, "") for i in ids], ids, features=(feat.rows(rows), feat.r[rows]),
                                 ranking=args.ranking, diversity=args.diversity)
             else:
                 rep = m.predict(queries[q], [passages[i] for i in ids], ids, ranking=args.ranking, diversity=args.diversity)

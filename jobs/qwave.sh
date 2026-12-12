@@ -3,7 +3,7 @@
 # and start the next phase only when the check says so (or after a correction).
 # GPU only where a backbone or the Laya teacher runs (q0 caches, qt teacher scores); heads, teaching, transfer and
 # reports read cached features and run on CPU nodes (jobs/env.sh cpu_opts): an A100 held at low utilisation gets the
-# job cancelled after ~2 h. First time: bash jobs/qwave.sh probe  (15-min CPU test).
+# job cancelled after ~2 h. First time: bash jobs/qwave.sh probe  (30-min CPU test).
 #   bash jobs/qwave.sh 1      HEADS: trainer v2 on Ettin-400m and Qwen3-4B (10 arms each), the stacked backbone's heads
 #                             (h = [h_Ettin400 ; h_Qwen4B ; z_Qwen4B], Ettin's ranking); meanwhile the caches and Laya
 #                             teacher scores later phases need (transfer pools; BGE-M3 and GTE caches)       ~18 A100 h
@@ -76,11 +76,12 @@ p4() {
   for b in $OTHER bgem3 gtemb; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
   AFTER=$(jid q2-stack2) go q3-stack2 bash jobs/qstage.sh apply stack2 > /dev/null
 }
-probe() {  # 15-minute CPU-only job: container, PyTorch threads, memory, feature files readable from a CPU node
-  local o; o=$(cpu_opts 16 0:15:00) || { echo "no CPU partition this account may use (reasons above); paste this and: sinfo -s"; return 1; }
+probe() {  # 30-minute CPU-only job: container, PyTorch threads, a memory-mapped read of the largest training cache
+  local o; o=$(cpu_opts 20 0:30:00) || { echo "no CPU partition this account may use (reasons above); paste this and: sinfo -s"; return 1; }
   sbatch -J qprobe-cpu -A cs_gy_6643-2026fa $o --output=$W/logs/%x_%j.out --wrap "source $R/jobs/env.sh
     echo node \$(hostname) cores \$(nproc) mem \$(free -g | awk '/Mem/{print \$2}') GB
-    OMP_NUM_THREADS=\${SLURM_CPUS_PER_TASK} RERANK_DEVICE=cpu py -c 'import torch, numpy as np, glob; print(\"torch\", torch.__version__, \"threads\", torch.get_num_threads(), \"cuda\", torch.cuda.is_available()); f = sorted(glob.glob(\"$W/work/features/*/seldev/vectors.npy\"))[0]; print(f, np.load(f, mmap_mode=\"r\").shape)' && echo PROBE OK || echo PROBE FAILED" && echo "probe submitted with $o; in ~5 min:  tail -n 5 \$(ls -t $W/logs/qprobe-cpu_*.out | head -1)"
+    OMP_NUM_THREADS=\${SLURM_CPUS_PER_TASK} RERANK_DEVICE=cpu py $R/jobs/qprobe.py $W/work && echo PROBE OK || echo PROBE FAILED" \
+    && echo "probe submitted with $o; in ~10 min:  tail -n 6 \$(ls -t $W/logs/qprobe-cpu_*.out | head -1)"
 }
 check() {
   squeue -h -u $USER -o '%j %T %M' > $W/logs/queue.txt 2>/dev/null

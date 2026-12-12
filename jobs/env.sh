@@ -21,20 +21,22 @@ secs() {  # Slurm time (M, M:S, H:M:S, D-H, D-H:M, D-H:M:S) -> seconds
   elif [ -z "$b" ]; then echo $(( 10#$a*60 )); elif [ -z "$c" ]; then echo $(( d*86400 + 10#$a*60 + 10#$b ))
   else echo $(( d*86400 + 10#$a*3600 + 10#$b*60 + 10#$c )); fi; }
 cpu_opts() {  # mem_gb [time] -> "-p <partition> -c <cores> --mem=<GB>G --time=<T>" for a CPU job
-  # CPU_PART if set, else every partition without GRES; the first with nodes of >= mem_gb + 2 GB that accepts this
+  # CPU_PART if set, else every partition without GRES; the first with nodes of >= 14 GB (the request is cut to fit smaller nodes) that accepts this
   # account (sbatch --test-only) wins. The time is capped at the partition's limit (jobs resume when resubmitted).
   # Why each partition was skipped goes to stderr.
-  local want=$1 t=${2:-20:00:00} p c m l tt err
+  local want=$1 t=${2:-20:00:00} p c m l tt err g
   for p in ${CPU_PART:-$(sinfo -h -o '%P %G' | awk '$2 ~ /null/ {gsub(/\*/, "", $1); print $1}' | sort -u)}; do
     c=$(sinfo -h -p $p -o '%c' | sort -n | tail -1); m=$(sinfo -h -p $p -o '%m' | sort -n | tail -1)
     l=$(sinfo -h -p $p -o '%l' | head -1)
     [ -n "$c" ] && [ -n "$m" ] || { echo "  cpu_opts: $p: no nodes listed" >&2; continue; }
-    [ $(( ${m%%+*} / 1024 )) -ge $(( want + 2 )) ] || { echo "  cpu_opts: $p: nodes have $(( ${m%%+*} / 1024 )) GB < $want GB" >&2; continue; }
-    c=$(( ${c%%+*} > 32 ? 32 : ${c%%+*} )); tt=$t
+    g=$want                          # features are memory-mapped on CPU nodes: smaller nodes get a smaller request (>= 12 GB)
+    [ ${m%%+*} -ge $(( (g + 1) * 1024 )) ] || g=$(( ${m%%+*} / 1024 - 2 ))
+    [ $g -ge 12 ] || { echo "  cpu_opts: $p: nodes have ${m%%+*} MB, under the 14 GB a job needs" >&2; continue; }
+    c=$(( ${c%%+*} > 48 ? 48 : ${c%%+*} )); tt=$t
     case $l in infinite|UNLIMITED|"") ;; *) [ $(secs $l) -lt $(secs $t) ] && tt=$l ;; esac
-    err=$(sbatch --test-only -A cs_gy_6643-2026fa -p $p -c $c --mem=${want}G --time=$tt --wrap=true 2>&1) \
+    err=$(sbatch --test-only -A cs_gy_6643-2026fa -p $p -c $c --mem=${g}G --time=$tt --wrap=true 2>&1) \
       || { echo "  cpu_opts: $p: $(echo "$err" | tail -1)" >&2; continue; }
-    echo "-p $p -c $c --mem=${want}G --time=$tt"; return
+    echo "-p $p -c $c --mem=${g}G --time=$tt"; return
   done
   return 1
 }

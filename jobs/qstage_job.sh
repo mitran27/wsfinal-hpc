@@ -11,7 +11,7 @@ trap 'S=; [ -f $O/job.json ] || S=FAILED; QUICK=1 bash $R/jobs/publish.sh $TAG $
 QUICK=1 bash $R/jobs/publish.sh $TAG STARTED > /dev/null 2>&1
 if nvidia-smi -L > /dev/null 2>&1; then DEV=gpu; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
 else DEV=cpu; N=${SLURM_CPUS_PER_TASK:-$(nproc)}                    # CPU node: cached features only
-  export RERANK_DEVICE=cpu OMP_NUM_THREADS=$N MKL_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N
+  export RERANK_DEVICE=cpu RERANK_Q_MMAP=1 OMP_NUM_THREADS=$N MKL_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N
   echo "CPU node $(hostname): $N cores, $(( $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1048576 )) GB" | tee -a $LOG; fi
 cp $R/code/configs/pilot.toml $W/configs/pilot.toml
 run() { rerank "$@" 2>&1 | grep -v -i warn | tee -a $LOG; return ${PIPESTATUS[0]}; }

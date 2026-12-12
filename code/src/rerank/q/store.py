@@ -14,7 +14,9 @@ The sub/zero/zpos rules are fixed here, before any head is evaluated on TREC DL 
 from __future__ import annotations
 
 import json
+import os
 import random
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,11 +36,16 @@ class Pool:
 
 
 class Cache:
-    """vectors.npy + scores.npy + pairs.tsv of one split, loaded into memory."""
+    """vectors.npy + scores.npy + pairs.tsv of one split, loaded into memory (or memory-mapped, RERANK_Q_MMAP=1)."""
+
+    mmap, nonfinite = False, 0                                   # defaults for in-memory caches built by hand (predict)
 
     def __init__(self, directory: Path, device: torch.device | None = None) -> None:
         self.dir = Path(directory)
-        self.vec = np.load(self.dir / "vectors.npy")
+        # RERANK_Q_MMAP=1 (CPU nodes with little RAM): vectors stay on disk and are paged in as pools are read (a pool
+        # is a contiguous block of rows, so reads are sequential); results are identical
+        self.mmap = os.environ.get("RERANK_Q_MMAP") == "1" and (device is None or torch.device(device).type == "cpu")
+        self.vec = np.load(self.dir / "vectors.npy", mmap_mode="r" if self.mmap else None)
         self.r = np.load(self.dir / "scores.npy").astype(np.float32)
         self.qids, self.pids, self.grades, self.by_qid = [], [], [], {}
         for qid, cands in io.read_candidates(self.dir / "pairs.tsv").items():
@@ -55,17 +62,28 @@ class Cache:
             chunk = self.vec[s:s + 65536]
             m = ~np.isfinite(chunk)
             if m.any():
-                if not self.vec.flags.writeable:
+                if not self.mmap and not self.vec.flags.writeable:
                     self.vec = np.array(self.vec)
                     chunk = self.vec[s:s + 65536]
-                chunk[m] = 0
+                if not self.mmap:                                # memory-mapped: zeroed per batch in rows()
+                    chunk[m] = 0
                 bad += int(m.sum())
         if bad:
             print(f"[cache {self.dir.name}] {bad} non-finite feature values set to 0", flush=True)
         self.nonfinite = bad
         self.device = device
-        self.tvec = torch.from_numpy(self.vec) if device is None else torch.from_numpy(self.vec).to(device)
+        if self.mmap:                                            # read-only map: torch only reads it
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                self.tvec = torch.from_numpy(self.vec)
+        else:
+            self.tvec = torch.from_numpy(self.vec) if device is None else torch.from_numpy(self.vec).to(device)
         self.tr = torch.from_numpy(self.r) if device is None else torch.from_numpy(self.r).to(device)
+
+    def rows(self, rows: np.ndarray) -> np.ndarray:
+        """Feature rows as an array, non-finite values zeroed (memory-mapped caches are fixed here, not on load)."""
+        v = np.asarray(self.vec[rows])
+        return np.where(np.isfinite(v), v, 0).astype(v.dtype) if self.mmap and self.nonfinite else v
 
     # ------------------------------------------------------------------ pools
     def eval_pools(self, depth: int = 100) -> list[Pool]:
@@ -110,6 +128,8 @@ class Cache:
             valid[i, :len(p.rows)] = True
         idx_d = idx.to(self.tvec.device)
         feats = self.tvec[idx_d].float().to(device)
+        if self.mmap and self.nonfinite:
+            feats = torch.nan_to_num(feats, nan=0.0, posinf=0.0, neginf=0.0)
         r = self.tr[idx_d].float().to(device)
         grades = torch.from_numpy(self.grades)[idx].masked_fill(~valid, -1)
         out = {"feats": feats, "r": r, "valid": valid.to(device), "grades": grades.to(device), "idx": idx,

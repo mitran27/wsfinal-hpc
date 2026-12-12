@@ -35,11 +35,10 @@ submit() {  # tag time stage arg
       echo "$1: already done (rm -rf $W/out/$1 to redo)"; return; fi
     echo "$1: finished on older code (${c:-not recorded}): redoing it; its finished models are reused"
   fi
-  local file=$R/jobs/qstage.sbatch opts= mem=32
+  local file=$R/jobs/qstage.sbatch opts= mem=${CPU_MEM:-20}
   if [ "$3" != teach ]; then        # cached features only: CPU (an idle A100 gets the job cancelled, ~2 h)
-    # RAM: the training cache + evaluation splits (Qwen3-4B heads peaked at 5.8 GB on the GPU nodes)
-    [[ $4 == *-8b-* ]] && mem=40
-    [ "$TR" = qtrain58 ] && { [[ $4 == *-8b-* ]] && mem=64; [[ $4 == *-4b-* ]] && mem=48; }
+    # RAM: features are memory-mapped on CPU nodes (RERANK_Q_MMAP=1), so 20 GB fits every backbone and sample
+    # (n2c48m24: 48 cores, 24 GB); CPU_MEM=<GB> overrides
     set -- "$1" "$(( 2 * 10#${2%%:*} )):${2#*:}" "$3" "$4"      # CPU runs may be slower: twice the time limit
     opts=$(cpu_opts $mem $2) || { echo "$1: no CPU partition with ${mem} GB this account may use (reasons above; CPU_PART=<name> to force); not submitted"; return; }
     file=$R/jobs/qstage_cpu.sbatch
