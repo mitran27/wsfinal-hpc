@@ -35,8 +35,15 @@ submit() {  # tag time stage arg
       echo "$1: already done (rm -rf $W/out/$1 to redo)"; return; fi
     echo "$1: finished on older code (${c:-not recorded}): redoing it; its finished models are reused"
   fi
+  local file=$R/jobs/qstage.sbatch opts= mem=48
+  if [ "$3" != teach ]; then        # cached features only: CPU (an idle A100 gets the job cancelled, ~2 h)
+    [[ $4 == *-8b-* || $4 == stack-* ]] && [ "$TR" = qtrain58 ] && mem=96
+    opts=$(cpu_opts $mem) || { echo "$1: no CPU partition with ${mem} GB this account may use (set CPU_PART=<name>); not submitted"; return; }
+    file=$R/jobs/qstage_cpu.sbatch
+    set -- "$1" "$(( 2 * 10#${2%%:*} )):${2#*:}" "$3" "$4"      # CPU runs may be slower: twice the time limit
+  fi
   rm -rf $W/out/$1
-  ID=$(sbatch --parsable -J $1 --time=$2 ${AFTER:+--dependency=afterok:$AFTER --kill-on-invalid-dep=yes} --export=ALL,TAG=$1,QSTAGE=$3,QARG="$4",RERANK_Q_TRAIN=$TR,QCODE=$(git -C $R rev-parse --short=7 HEAD) $R/jobs/qstage.sbatch) && echo "$1 -> job $ID ($2)"
+  ID=$(sbatch --parsable -J $1 --time=$2 $opts ${AFTER:+--dependency=afterok:$AFTER --kill-on-invalid-dep=yes} --export=ALL,TAG=$1,QSTAGE=$3,QARG="$4",RERANK_Q_TRAIN=$TR,QCODE=$(git -C $R rev-parse --short=7 HEAD) $file) && echo "$1 -> job $ID ($2${opts:+, $opts})"
 }
 case $1 in
   heads) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do

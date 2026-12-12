@@ -9,7 +9,10 @@ echo "TAG=$TAG stage=$QSTAGE arg=$QARG train=$RERANK_Q_TRAIN start $(date)" | te
 trap 'exit 143' TERM                                   # timeout/cancel: still publish the final state
 trap 'S=; [ -f $O/job.json ] || S=FAILED; QUICK=1 bash $R/jobs/publish.sh $TAG $S > /dev/null 2>&1' EXIT
 QUICK=1 bash $R/jobs/publish.sh $TAG STARTED > /dev/null 2>&1
-nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
+if nvidia-smi -L > /dev/null 2>&1; then DEV=gpu; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tee -a $LOG
+else DEV=cpu; N=${SLURM_CPUS_PER_TASK:-$(nproc)}                    # CPU node: cached features only
+  export RERANK_DEVICE=cpu OMP_NUM_THREADS=$N MKL_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N
+  echo "CPU node $(hostname): $N cores, $(( $(grep MemTotal /proc/meminfo | awk '{print $2}') / 1048576 )) GB" | tee -a $LOG; fi
 cp $R/code/configs/pilot.toml $W/configs/pilot.toml
 run() { rerank "$@" 2>&1 | grep -v -i warn | tee -a $LOG; return ${PIPESTATUS[0]}; }
 report_all() {   # build the LayaRanker-Q report on Torch for each training sample of this backbone (CPU; never fails the job)
@@ -57,6 +60,7 @@ case $QSTAGE in
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
 esac
 hours=$(echo "($(date +%s) - $start) / 3600" | bc -l)
-printf '{"tag": "%s", "a100_hours": %.3f, "slurm_job": "%s", "rc": %d, "code": "%s"}\n' $TAG $hours "$SLURM_JOB_ID" $RC "${QCODE:-}" > $O/job.json
-echo "end $(date) rc=$RC a100_hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
+gpu_h=$([ $DEV = gpu ] && echo $hours || echo 0)
+printf '{"tag": "%s", "a100_hours": %.3f, "hours": %.3f, "device": "%s", "slurm_job": "%s", "rc": %d, "code": "%s"}\n' $TAG $gpu_h $hours $DEV "$SLURM_JOB_ID" $RC "${QCODE:-}" > $O/job.json
+echo "end $(date) rc=$RC $DEV hours=$(printf %.2f $hours)  ->  download $O" | tee -a $LOG
 exit $RC

@@ -1,6 +1,9 @@
 #!/bin/bash
 # LayaRanker-Q wave 3 in four phases. Start a phase, wait for its jobs, run the check, paste the check to Claude,
-# and start the next phase only when the check says so (or after a correction). ~70 A100 h in all.
+# and start the next phase only when the check says so (or after a correction).
+# GPU only where a backbone or the Laya teacher runs (q0 caches, qt teacher scores); heads, teaching, transfer and
+# reports read cached features and run on CPU nodes (jobs/env.sh cpu_opts): an A100 held at low utilisation gets the
+# job cancelled after ~2 h. First time: bash jobs/qwave.sh probe  (15-min CPU test).
 #   bash jobs/qwave.sh 1      HEADS: trainer v2 on Ettin-400m and Qwen3-4B (10 arms each), the stacked backbone's heads
 #                             (h = [h_Ettin400 ; h_Qwen4B ; z_Qwen4B], Ettin's ranking); meanwhile the caches and Laya
 #                             teacher scores later phases need (transfer pools; BGE-M3 and GTE caches)       ~18 A100 h
@@ -47,6 +50,7 @@ p2() {
   for b in ettin400 qwen4b; do AFTER= go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58 > /dev/null; done
   for b in bgem3 gtemb; do AFTER=$(jid q0-$b) go q1-$b bash jobs/qstage.sh heads $b > /dev/null; done
   for b in $OTHER bgem3 gtemb; do AFTER= go q0-$b-extra bash jobs/qcache.sh $b extra > /dev/null; done
+  for b in $OTHER bgem3 gtemb; do AFTER= go q0-$b-qtrain58 bash jobs/qcache.sh $b qtrain58 > /dev/null; done   # 58k sample
 }
 p3() {
   echo "== phase 3: final architecture + transfer (stack, Ettin-400m, Qwen3-4B) + teaching on the other backbones"
@@ -62,10 +66,18 @@ p3() {
   for b in $OTHER; do AFTER=$(jid q6-$b) go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
   for b in bgem3 gtemb; do AFTER=$(jid q1-$b) go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
   for b in ettin400 qwen4b; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
+  for b in $OTHER bgem3 gtemb; do AFTER=$(jid q0-$b-qtrain58) go q6-$b-qtrain58 bash jobs/qstage.sh retrain $b qtrain58 > /dev/null; done
 }
 p4() {
   echo "== phase 4: transfer on the other backbones"
   for b in $OTHER bgem3 gtemb; do AFTER=$(dep $(jid q0-$b-extra) $(jid q2-$b)) go q3-$b bash jobs/qstage.sh apply $b > /dev/null; done
+  for b in $OTHER bgem3 gtemb; do AFTER=$(jid q6-$b-qtrain58) go q2-$b-qtrain58 bash jobs/qstage.sh ext $b qtrain58 > /dev/null; done
+}
+probe() {  # 15-minute CPU-only job: container, PyTorch threads, memory, feature files readable from a CPU node
+  local o; o=$(cpu_opts 48) || { echo "no CPU partition this account may use; run: sinfo -s  and paste it"; return 1; }
+  sbatch -J qprobe-cpu -A cs_gy_6643-2026fa $o --time=0:15:00 --output=$W/logs/%x_%j.out --wrap "source $R/jobs/env.sh
+    echo node \$(hostname) cores \$(nproc) mem \$(free -g | awk '/Mem/{print \$2}') GB
+    OMP_NUM_THREADS=\${SLURM_CPUS_PER_TASK} RERANK_DEVICE=cpu py -c 'import torch, numpy as np, glob; print(\"torch\", torch.__version__, \"threads\", torch.get_num_threads(), \"cuda\", torch.cuda.is_available()); f = sorted(glob.glob(\"$W/work/features/*/seldev/vectors.npy\"))[0]; print(f, np.load(f, mmap_mode=\"r\").shape)' && echo PROBE OK || echo PROBE FAILED" && echo "probe submitted with $o; in ~5 min:  tail -n 5 \$(ls -t $W/logs/qprobe-cpu_*.out | head -1)"
 }
 check() {
   squeue -h -u $USER -o '%j %T %M' > $W/logs/queue.txt 2>/dev/null
@@ -76,6 +88,7 @@ check() {
 case $1 in
   1|2|3|4) ;;
   check) check $2; exit ;;
+  probe) probe; exit ;;
   *) awk 'NR > 1 && /^#/ {print; next} NR > 1 {exit}' "$0"; exit 1 ;;
 esac
 if [ ! -s $W/work/external/scifact/passages.tsv ]; then          # transfer bundle ships in this repo (inputs/xbundle)

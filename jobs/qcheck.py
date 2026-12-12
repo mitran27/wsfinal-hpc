@@ -22,10 +22,11 @@ PHASES = {
     1: ["q6-ettin400", "q6-qwen4b", "q1-stack", "q0-ettin400-extra", "q0-qwen4b-extra", "q0-bgem3", "q0-gtemb",
         "qt-laya-extra", "qt-laya-typed-extra"],
     2: ["q2-ettin400", "q2-qwen4b", "q2-stack"] + [f"q6-{b}" for b in OTHER] + ["q6-ettin400-qtrain58",
-        "q6-qwen4b-qtrain58", "q1-bgem3", "q1-gtemb"] + [f"q0-{b}-extra" for b in OTHER + ("bgem3", "gtemb")],
+        "q6-qwen4b-qtrain58", "q1-bgem3", "q1-gtemb"] + [f"q0-{b}-extra" for b in OTHER + ("bgem3", "gtemb")]
+       + [f"q0-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
     3: ["q3-stack", "q3-ettin400", "q3-qwen4b"] + [f"q2-{b}" for b in OTHER + ("bgem3", "gtemb")]
-       + ["q2-ettin400-qtrain58", "q2-qwen4b-qtrain58"],
-    4: [f"q3-{b}" for b in OTHER + ("bgem3", "gtemb")],
+       + ["q2-ettin400-qtrain58", "q2-qwen4b-qtrain58"] + [f"q6-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
+    4: [f"q3-{b}" for b in OTHER + ("bgem3", "gtemb")] + [f"q2-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")],
 }
 GATE = {1: ("q6-ettin400", "q6-qwen4b", "q1-stack"),       # what the next phase needs finished and healthy; the
         2: ("q2-ettin400", "q2-qwen4b", "q2-stack"),       # phase's other jobs may still run (the next phase waits
@@ -52,7 +53,7 @@ def state(tag):
     f = W / "out" / tag / "job.json"
     if f.exists():
         j = json.loads(f.read_text())
-        h = f"{j.get('a100_hours', 0):.1f} h"
+        h = f"{j.get('hours', j.get('a100_hours', 0)):.1f} h{' CPU' if j.get('device') == 'cpu' else ''}"
         return (f"DONE {h}", "done") if j.get("rc") == 0 else (f"FAILED rc={j.get('rc')} {h}", "failed")
     return "not submitted", "missing"
 
