@@ -13,7 +13,7 @@
 #                             head (width 512, 2 blocks) on the stack; each against a matched continuation; a report
 #                             right after. Meanwhile: heads on eight more backbone samples (Ettin-1B/150M,
 #                             Qwen3-0.6B/8B, Ettin/Qwen on all 58k training queries, BGE-M3, GTE)             ~30 A100 h
-#   bash jobs/qwave.sh 3      FINAL ARCHITECTURE + TRANSFER: the stack's final model folder
+#   bash jobs/qwave.sh 3      FINAL ARCHITECTURE + TRANSFER: anchored head taught by Laya; the stack's final model folder
 #                             (out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens, with decisions_eval.md)
 #                             and transfer / dense / hybrid pools for the stack, Ettin, Qwen; teaching on the rest ~18 A100 h
 #   bash jobs/qwave.sh 4      TRANSFER on the other backbones                                                  ~4 A100 h
@@ -56,6 +56,9 @@ p2() {
 p3() {
   echo "== phase 3: final architecture + transfer (stack, Ettin-400m, Qwen3-4B) + teaching on the other backbones"
   local x=$W/work/features
+  # the final head is now the anchored one (phase 2: A16/A17 won on DL on every backbone): teaching of it on the three
+  # main backbones (finished teaching runs are reused; only the anchored head's runs train)
+  for b in ettin400 qwen4b stack; do AFTER= go q2-$b bash jobs/qstage.sh ext $b > /dev/null; done
   if [ -z "$(jid q0-ettin400-extra)$(jid q0-qwen4b-extra)" ] && ! { [ -s $x/ettin-reranker-400m-v1-L512/x-scifact/scores.npy ] &&
        [ -s $x/qwen3-reranker-4b-L512/x-scifact/scores.npy ]; }; then
     echo "  q3-stack: the Ettin/Qwen transfer caches are missing; rerun phase 1 (its qcache jobs resume)"

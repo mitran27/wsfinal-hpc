@@ -27,11 +27,13 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
 has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
 NEED=c1949db      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
+NEED_EXT=c1949db  # ext (teaching) and apply jobs: the anchored final head (teaching + its model folder)
 submit() {  # tag time stage arg
   squeue -h -u $USER -o '%j' | grep -qx "$1" && { echo "$1: already queued"; return; }
   if [ -f $W/out/$1/job.json ] && grep -q '"rc": 0' $W/out/$1/job.json; then
     local c; c=$(grep -o '"code": "[0-9a-f]*"' $W/out/$1/job.json | cut -d'"' -f4)
-    if [ "$3" = teach ] || { [ -n "$c" ] && git -C $R merge-base --is-ancestor $NEED $c 2>/dev/null; }; then
+    local need=$NEED; case $3 in ext|apply) need=$NEED_EXT ;; esac
+    if [ "$3" = teach ] || { [ -n "$c" ] && git -C $R merge-base --is-ancestor $need $c 2>/dev/null; }; then
       echo "$1: already done (rm -rf $W/out/$1 to redo)"; return; fi
     echo "$1: finished on older code (${c:-not recorded}): redoing it; its finished models are reused"
   fi
@@ -39,7 +41,6 @@ submit() {  # tag time stage arg
   if [ "$3" != teach ]; then        # cached features only: CPU (an idle A100 gets the job cancelled, ~2 h)
     # RAM: features are memory-mapped on CPU nodes (RERANK_Q_MMAP=1), so 20 GB fits every backbone and sample
     # (n2c48m24: 48 cores, 24 GB); CPU_MEM=<GB> overrides
-    set -- "$1" "$(( 2 * 10#${2%%:*} )):${2#*:}" "$3" "$4"      # CPU runs may be slower: twice the time limit
     opts=$(cpu_opts $mem $2) || { echo "$1: no CPU partition with ${mem} GB this account may use (reasons above; CPU_PART=<name> to force); not submitted"; return; }
     file=$R/jobs/qstage_cpu.sbatch
   fi

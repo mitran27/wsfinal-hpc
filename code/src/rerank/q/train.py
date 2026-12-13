@@ -22,7 +22,7 @@ from torch.nn import functional as F
 
 from rerank.config import Config
 from rerank.q import decide
-from rerank.q.head import ANCHOR, DECISION, INDEP, QHead, anchor_penalty, hurdle_terms
+from rerank.q.head import ANCHOR, DECISION, INDEP, QHead, anchor_penalty, hurdle_terms, start_bias
 from rerank.q.losses import brier_terms, objective, targets
 from rerank.q.store import Cache, Pool, TrainSampler, write_json
 
@@ -345,6 +345,10 @@ def _load_head(cfg, tag, mt, train, device) -> tuple[QHead, dict]:
     h = QHead(ck["in_dim"], ck["variant"])
     h.load_state_dict(ck["state_dict"])
     meta = json.loads((qdir(cfg, tag) / mt / "meta.json").read_text())
+    if ck["variant"] in ANCHOR:                     # continued anchored head: same anchor (Platt start) and strength
+        init = json.loads((qdir(cfg, tag) / "init.json").read_text())
+        h.bias0.copy_(start_bias(init["alpha0"], init["beta0"], init["pool_rate"]))
+        h.w_anchor = meta.get("w_anchor", W_ANCHOR)
     if meta.get("trainer") != TRAINER:
         raise RuntimeError(f"{tag}/{mt} was trained by trainer v{meta.get('trainer', 1)}; rerun the heads stage first")
     return h.to(device), meta
@@ -480,7 +484,10 @@ def _vote_ranking(cfg: Config, tag: str, device, caches: dict, report: dict) -> 
         report["vote_rank"] = {m: float(np.mean([x.get("seldev_mrr10", np.nan) for x in metas[m]])) for m in metas}
 
 
-FINAL = "attn_indep_dec_xl"     # the final architecture's head (stacked backbones): taught by Laya too, folders <mode>-xl-s*
+FINAL = "attn_anchor_dec"       # the final architecture's head: anchored decision head (phase 2: on TREC DL it beat
+                                # attn_indep_dec on expected-F1 and Brier on every backbone tested, and on seldev Brier on all
+                                # nine; the width-512 head lost on the stack), taught on every backbone, folders <mode>-anc-s*
+XL = "attn_indep_dec_xl"        # width 512, 2 blocks: taught by Laya on stacked backbones (folders <mode>-xl-s*; A14)
 
 
 def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict, extra: dict | None) -> None:
@@ -489,8 +496,9 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
       distill_dec  the eligible Laya teachers' decision behaviour: answer or abstain, how many passages are relevant,
                    where to cut the ranked list (losses.behaviour_loss; no passage-level relevance targets)
       distill_rr   the same behaviour taught by the other screened rerankers (their calibrated probabilities, averaged)
-    On a stacked backbone the final architecture's head (FINAL, width 512, 2 blocks) is also taught by Laya against its
-    own continuation (folders distill_dec-xl-s*, cont_dec-xl-s*). The rerankers stay the backbones; a student never
+    The final architecture's head (FINAL, the anchored decision head) gets the same teachers and control on every backbone
+    (folders distill_dec-anc-s*, distill_rr-anc-s*, cont_dec-anc-s*); on a stacked backbone the width-512 head (XL) is
+    also taught by Laya (distill_dec-xl-s*, cont_dec-xl-s*). The rerankers stay the backbones; a student never
     learns from its own reranker(s)."""
     from rerank.q import stack
     from rerank.q import teachers as T
@@ -506,9 +514,9 @@ def _dec_distillation(cfg: Config, tag: str, device, caches: dict, report: dict,
         teach["distill_dec"] = (extra, report["teachers"])
     if rr is not None:
         teach["distill_rr"] = ({"t_rel": rr["t_rel"], "t_grade": rr["t_grade"]}, rr["teachers"])
-    plans = [("attn_indep_dec", "", list(teach))]
+    plans = [("attn_indep_dec", "", list(teach)), (FINAL, "-anc", list(teach))]
     if stack.parts(cfg, tag) and "distill_dec" in teach:
-        plans.append((FINAL, "-xl", ["distill_dec"]))
+        plans.append((XL, "-xl", ["distill_dec"]))
     for v, suf, modes in plans:
         metas = {m: [] for m in modes + ["cont_dec"]}
         for seed in SEEDS if modes else ():

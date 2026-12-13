@@ -109,9 +109,8 @@ class QHead(nn.Module):
 
     def init_from(self, alpha0: float, beta0: float, pool_rate: float, r_mean: float, r_std: float) -> None:
         """Start at a global Platt fit (alpha0, beta0) and the observed pool-positive rate."""
-        p = min(max(pool_rate, 1e-3), 1 - 1e-3)
         with torch.no_grad():
-            self.pool_out.bias.copy_(torch.tensor([softplus_inv(max(alpha0, 1e-3)), beta0, math.log(p / (1 - p))]))
+            self.pool_out.bias.copy_(start_bias(alpha0, beta0, pool_rate))
             self.bias0.copy_(self.pool_out.bias)
             self.r_mean.fill_(r_mean)
             self.r_std.fill_(max(r_std, 1e-6))
@@ -161,6 +160,12 @@ class QHead(nn.Module):
         if self.grade_out is not None:
             res["grade_logits"] = self.grade_out(out)
         return res
+
+
+def start_bias(alpha0: float, beta0: float, pool_rate: float) -> torch.Tensor:
+    """pool_out bias of the Platt start (also the anchor of attn_anchor_dec, restored when a saved head is continued)."""
+    p = min(max(pool_rate, 1e-3), 1 - 1e-3)
+    return torch.tensor([softplus_inv(max(alpha0, 1e-3)), beta0, math.log(p / (1 - p))])
 
 
 def anchor_penalty(head: QHead) -> torch.Tensor:

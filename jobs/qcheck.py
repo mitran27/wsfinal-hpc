@@ -24,7 +24,7 @@ PHASES = {
     2: ["q2-ettin400", "q2-qwen4b", "q2-stack"] + [f"q6-{b}" for b in OTHER] + ["q6-ettin400-qtrain58",
         "q6-qwen4b-qtrain58", "q1-bgem3", "q1-gtemb"] + [f"q0-{b}-extra" for b in OTHER + ("bgem3", "gtemb")]
        + [f"q0-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q1-stack2"],
-    3: ["q3-stack", "q3-ettin400", "q3-qwen4b"] + [f"q2-{b}" for b in OTHER + ("bgem3", "gtemb")]
+    3: ["q2-ettin400", "q2-qwen4b", "q2-stack", "q3-stack", "q3-ettin400", "q3-qwen4b"] + [f"q2-{b}" for b in OTHER + ("bgem3", "gtemb")]
        + ["q2-ettin400-qtrain58", "q2-qwen4b-qtrain58"] + [f"q6-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q2-stack2"],
     4: [f"q3-{b}" for b in OTHER + ("bgem3", "gtemb")] + [f"q2-{b}-qtrain58" for b in OTHER + ("bgem3", "gtemb")] + ["q3-stack2"],
 }
@@ -34,10 +34,10 @@ GATE = {1: ("q6-ettin400", "q6-qwen4b", "q1-stack"),       # what the next phase
         4: tuple(PHASES[4])}
 TESTS = {1: ("T1", "T2", "A3", "A4", "A5", "A7", "A8", "A9", "A12", "A13", "A16", "A17"),
          2: ("A6", "A10", "A11", "A14", "A15", "F1", "F2", "F3", "F4", "S1", "S2", "R1", "R2"),
-         3: ("F1", "F2", "F3", "F4"), 4: ()}
+         3: ("A18", "A19", "A20", "A21", "F1", "F2", "F3", "F4"), 4: ()}
 MAIN = ("attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")    # arms that must train (not stay at their init)
 NONFINITE = 30                                                 # > 1% of 3000 steps skipped in one run = unstable
-FINAL = W / "out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-xl-ens/decisions_eval.json"
+FINAL = W / "out/q3-stack/bundles/stack-ettin400-qwen4b/distill_dec-anc-ens/decisions_eval.json"
 
 queue = {}
 if QUEUE.exists():

@@ -21,8 +21,8 @@ report_all() {   # build the LayaRanker-Q report on Torch for each training samp
     [ -f "$W/work/q/$d/labels_summary.json" ] || continue
     rerank q-report --backbone "$d" > "$O/report_$d.txt" 2>&1 && echo "report $d built" | tee -a $LOG || echo "report $d FAILED (see report_$d.txt)" | tee -a $LOG
     [ -d "$W/work/q/$d/report" ] && { mkdir -p "$O/report/$d"; cp -r "$W/work/q/$d/report/." "$O/report/$d/"; }
-    local ms="distill_dec:ens distill_rr:ens attn_indep_dec:ens attn_rank_rcr:ens"
-    [[ $d == stack-* ]] && ms="distill_dec-xl:ens $ms"      # the final architecture (bundles/<stack>/distill_dec-xl-ens)
+    local ms="distill_dec-anc:ens distill_dec:ens distill_rr:ens attn_indep_dec:ens attn_rank_rcr:ens"
+    [[ $d == stack-* ]] && ms="$ms distill_dec-xl:ens"      # final architecture: bundles/<backbone>/distill_dec-anc-ens
     for m in $ms; do   # usable model folders (rerank qdecide): the decision head taught by Laya / by the other
       # rerankers / labels only, the candidate-aware ranker; each a seed ensemble + calibration
       rerank qbundle --backbone "$d" --model "$m" "$O/bundles/$d/${m/:/-}" >> "$O/report_$d.txt" 2>&1 \

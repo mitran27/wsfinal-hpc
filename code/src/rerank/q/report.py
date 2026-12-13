@@ -25,8 +25,11 @@ A10 the other rerankers teaching the same behaviour (distill_rr vs cont_dec, T2 
 distill_rr). A12 / A13 two-parameter recalibration of attn_indep_dec (shift + temperature fitted on calib,
 rows "<model>+scale") vs shift only, on the T1 / T2 metrics. Stacked backbones (rerank.q.stack: [h_A ; h_B ; z_B], ranking A's): S1 / S2 the stacked decision head vs
 reranker A's own (same ranking, same pools; rows "<A>/labels-attn_indep_dec-s*") on the T1 / T2 metrics.
-The final architecture (stacked backbone, attn_indep_dec_xl head, Laya teacher, seed ensemble; row "ens<n>-final"):
-A14 its Laya teacher vs its continuation; F1 / F2 the deployed ensemble vs the raw reranker + Platt (expected-F1 on
+A18 / A19 Laya teaching the anchored head (distill_dec vs cont_dec on attn_anchor_dec, T2 / T1 metrics); A20 / A21 the
+other rerankers teaching it. A14 Laya teaching the width-512 head on stacked backbones.
+The final architecture (attn_anchor_dec head, Laya teacher, seed ensemble; row "ens<n>-final"). It was the width-512
+head until phase 2: there the anchored head had the lower seldev Brier on all nine backbones and beat attn_indep_dec on
+TREC DL (A16 / A17) on each backbone tested, while the width-512 head lost to attn_indep_dec on the stack (A7). F1 / F2 the deployed ensemble vs the raw reranker + Platt (expected-F1 on
 Platt probabilities, the bottom line); F3 / F4 vs reranker A's simplest decision head (labels-only attn_indep_dec).
 Heads read each pool's top-32 rows by raw score (train.WINDOW, the largest training pool); see train.head_outputs.
 Baselines from the literature (computed here, CPU): raw + Platt and raw + isotonic probabilities; best fixed k
@@ -50,7 +53,8 @@ B_BOOT, B_PERM = 10000, 10000
 ARMS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_hurdle_b2", "attn_hurdle_score",
         "attn_rank", "attn_rank_rcr", "attn_anchor_dec")
 PRIMARY = ("T1_brier_attn_vs_ffn", "T2_f1_hurdle_vs_indep")
-FINAL = "attn_indep_dec_xl"        # the final architecture's head (stacked backbone, Laya-taught, seed ensemble)
+FINAL = "attn_anchor_dec"          # the final architecture's head (Laya-taught seed ensemble; chosen after phase 2, see doc)
+XL = "attn_indep_dec_xl"           # width-512 head, Laya-taught on stacked backbones (A14)
 SCALED = ("attn_indep_dec",)       # arms also evaluated with a fitted temperature (tests A12, A13)
 ENSEMBLE = ("attn_hurdle", "attn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_rank_rcr", "attn_anchor_dec")   # rows "ens<n>-<arm>"
 
@@ -628,7 +632,11 @@ def build(cfg, tag: str) -> dict:
                                           "S2_f1_stacked_vs_own": ("labels/attn_indep_dec", "primary:attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A9_f1_seed_ensemble": ("ens:attn_indep_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
                                           "A16_f1_anchored_head": ("attn_anchor_dec", "attn_indep_dec", "sub", "f1_ef1", 1),
-                                          "A17_brier_anchored_head": ("attn_anchor_dec", "attn_indep_dec", "ord", "brier_judged", -1)}.items():
+                                          "A17_brier_anchored_head": ("attn_anchor_dec", "attn_indep_dec", "ord", "brier_judged", -1),
+                                          "A18_f1_laya_teacher_anchored": ("distill_dec/attn_anchor_dec", "cont_dec/attn_anchor_dec", "sub", "f1_ef1", 1),
+                                          "A19_brier_laya_teacher_anchored": ("distill_dec/attn_anchor_dec", "cont_dec/attn_anchor_dec", "ord", "brier_judged", -1),
+                                          "A20_f1_reranker_teacher_anchored": ("distill_rr/attn_anchor_dec", "cont_dec/attn_anchor_dec", "sub", "f1_ef1", 1),
+                                          "A21_brier_reranker_teacher_anchored": ("distill_rr/attn_anchor_dec", "cont_dec/attn_anchor_dec", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -730,7 +738,8 @@ def _extensions(res: dict, ms: dict) -> dict:
     rows = {}
     for fam, stage in [("attn_hurdle", st) for st in ("labels", "cont", "distill", "rcont", "rlcd")] + \
                       [("attn_indep_dec", st) for st in ("labels", "cont_dec", "distill_dec", "distill_rr")] + \
-                      [(FINAL, st) for st in ("labels", "cont_dec", "distill_dec")]:
+                      [(FINAL, st) for st in ("labels", "cont_dec", "distill_dec", "distill_rr")] + \
+                      [(XL, st) for st in ("labels", "cont_dec", "distill_dec")]:
         mm = [m for m, meta in ms.items() if meta.get("stage") == stage and meta["variant"] == fam]
         if not mm:
             continue
