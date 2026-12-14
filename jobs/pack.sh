@@ -16,5 +16,5 @@ fi
 rm -f ~/qresults.zip
 { echo status.txt; find q*/ -type f -size -20M \( -name job.json -o -name train.log -o -name 'report_*.txt' -o -name labels_summary.json -o -name history.json -o -name meta.json \
     -o -name extensions.json -o -name apply.json -o -name pick.json -o -name screen.json -o -name init.json -o -path '*/meta/*.json' \
-    -o -path '*/report/*' -o -path '*/dense/*' -o -path '*/latency/*' -o -path '*/teachers/*.json' \); } | zip -0 -q ~/qresults.zip -@
+    -o -path '*/report/*' -o -path '*/dense/*' -o -path '*/drank/*' -o -path '*/latency/*' -o -path '*/teachers/*.json' \); } | zip -0 -q ~/qresults.zip -@
 ls -lh ~/qresults.zip

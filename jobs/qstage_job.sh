@@ -59,6 +59,8 @@ case $QSTAGE in
          report_all ;;
   dense) set -- $QARG; run qdense "$1" --teachers "${@:2}" || RC=1        # main experiment (CPU)
          mkdir -p $O/dense/$1; cp $W/work/dense/$1/{results.json,tables.md,train.log} $O/dense/$1/ 2>/dev/null ;;
+  drank) set -- $QARG; run qdrank "$1" "$2" || RC=1                        # dense candidate-aware ranking (CPU)
+         mkdir -p "$O/drank/$1+$2"; cp "$W/work/drank/$1+$2"/{results.json,tables.md,train.log} "$O/drank/$1+$2/" 2>/dev/null ;;
   report) report_all ;;
   nostack) echo "STOPPED: the stacked features $QARG were not built (see above)" | tee -a $LOG; RC=1 ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;

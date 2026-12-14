@@ -237,6 +237,11 @@ def cmd_qdense(cfg, args):
     _print(run(cfg, args.backbone, tuple(args.teachers)))
 
 
+def cmd_qdrank(cfg, args):
+    from rerank.q.drank import run
+    _print(run(cfg, (args.a, args.b)))
+
+
 def cmd_qapi(cfg, args):
     from rerank.q.apiteach import score_split
     for s in args.splits:
@@ -514,6 +519,9 @@ def main(argv=None) -> None:
     s = sub.add_parser("qdense", help="main experiment: decision heads on dense TREC DL labels (DL22/23 fit, DL21 "
                        "selection, DL19/20 test) vs calibration and score-only controls; optional teacher rows")
     s.add_argument("backbone"); s.add_argument("--teachers", nargs="*", default=[]); s.set_defaults(fn=cmd_qdense)
+    s = sub.add_parser("qdrank", help="candidate-aware ranking on dense graded TREC DL labels: two-backbone fusion "
+                       "baselines (incl. per-query oracle) vs residual LambdaRank + grade heads")
+    s.add_argument("a"); s.add_argument("b"); s.set_defaults(fn=cmd_qdrank)
     s = sub.add_parser("qapi", help="API decision teacher via OpenRouter (Jev / Gemini Decision 1): count + any per pool")
     s.add_argument("model", choices=["jev", "gemini"]); s.add_argument("splits", nargs="+")
     s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512"); s.add_argument("--limit", type=int)
