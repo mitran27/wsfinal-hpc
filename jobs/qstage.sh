@@ -11,6 +11,7 @@
 #            steps and kept their init): 10 arms incl. attn_rank(_rcr), ffn_indep, attn_indep_dec(_xl); report + model folders on Torch -> out/q6-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh rank <backbone> [qtrain58]  the candidate-aware ranker arm (attn_rank) on a backbone whose other
 #            heads exist (they are skipped, resume) + its report -> out/q5-<backbone>[-qtrain58]
+#   bash jobs/qstage.sh llm pilot|full             local Qwen3-14B decision teacher (count distribution per pool, A100) -> out/qt-qwen14b[-pilot]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results
 #   AFTER=<jobid[:jobid]> makes the job wait for those jobs to finish OK (the input checks are then skipped).
 # Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
@@ -23,6 +24,7 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
                     ettin1b) echo ettin-reranker-1b-v1-L512;; qwen06) echo qwen3-reranker-0.6b-L512;;
                     qwen4b) echo qwen3-reranker-4b-L512;; qwen8b) echo qwen3-reranker-8b-L512;;
                     bgem3) echo bge-reranker-v2-m3-L512;; gtemb) echo gte-reranker-modernbert-base-L512;;
+                    ettin400ml) echo ettin-reranker-400m-v1-L512-ml14-21;;
                     stack) echo stack-ettin400-qwen4b;; stack2) echo stack-ettin400-bgem3;; *) return 1;; esac; }
 has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
 TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
@@ -38,7 +40,7 @@ submit() {  # tag time stage arg
     echo "$1: finished on older code (${c:-not recorded}): redoing it; its finished models are reused"
   fi
   local file=$R/jobs/qstage.sbatch opts= mem=${CPU_MEM:-20}
-  if [ "$3" != teach ]; then        # cached features only: CPU (an idle A100 gets the job cancelled, ~2 h)
+  if [ "$3" != teach ] && [ "$3" != llm ]; then        # cached features only: CPU (an idle A100 gets the job cancelled, ~2 h)
     # RAM: features are memory-mapped on CPU nodes (RERANK_Q_MMAP=1), so 20 GB fits every backbone and sample
     # (n2c48m24: 48 cores, 24 GB); CPU_MEM=<GB> overrides
     opts=$(cpu_opts $mem $2) || { echo "$1: no CPU partition with ${mem} GB this account may use (reasons above; CPU_PART=<name> to force); not submitted"; return; }
@@ -65,6 +67,10 @@ case $1 in
   apply) f=$(feat $2) || { echo "usage: qstage.sh apply <backbone>"; exit 1; }
          has $f x-scifact || [ -n "$AFTER" ] || { echo "$2: run 'qcache.sh $2 extra' first"; exit 1; }
          submit q3-$2 6:00:00 apply $f ;;
+  llm)   case $2 in   # G3: local Qwen3-14B decision teacher (A100); needs the model in the HF cache (see suggestions.md)
+           pilot) submit qt-qwen14b-pilot 2:00:00 llm "dl21 dl22 dl23 --shuffle" ;;       # needs q0-ettin400-trecdl
+           full)  submit qt-qwen14b 8:00:00 llm "dl21 dl22 dl23 calib seldev qtrain" ;;  # after the pilot passes
+           *) echo "usage: qstage.sh llm pilot|full"; exit 1 ;; esac ;;
   rank)  f=$(feat $2) || { echo "usage: qstage.sh rank <backbone> [qtrain58]"; exit 1; }
          D=$f; [ "$TR" = qtrain ] || D=$f+$TR
          [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }

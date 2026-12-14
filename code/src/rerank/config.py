@@ -59,6 +59,7 @@ class BackboneConfig:
     max_query_tokens: int = 64
     batch_size: int = 64
     dtype: str = "auto"
+    layers: str = ""          # st-crossencoder only: extra encoder layers whose [CLS] states join h_i, e.g. "14,21" (G7)
 
     @property
     def tag(self) -> str:
@@ -66,7 +67,8 @@ class BackboneConfig:
         if self.kind == "laya":
             return f"laya-{self.revision[:7]}-L{self.max_length}"
         name = self.fallback.split("/")[-1].lower()
-        return f"{name}-L{self.max_length}"
+        extra = f"-ml{self.layers.replace(',', '-')}" if self.layers else ""
+        return f"{name}-L{self.max_length}{extra}"
 
 
 @dataclass

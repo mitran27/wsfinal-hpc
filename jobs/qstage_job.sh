@@ -45,6 +45,8 @@ case $QSTAGE in
          run qteach $T "$@" --batch-size 128 || RC=1
          mkdir -p $O/teachers/$T; for s in "$@"; do cp $W/work/teachers/$T/$s.* $O/teachers/$T/ 2>/dev/null; done
          [ "$*" = extra ] && cp $W/work/teachers/$T/x-*.* $W/work/teachers/$T/*-dense.* $W/work/teachers/$T/*-hybrid.* $O/teachers/$T/ 2>/dev/null ;;
+  llm)   run qllm $QARG || RC=1
+         mkdir -p $O/teachers/qwen3-14b; cp $W/work/teachers/qwen3-14b/*.json $W/work/teachers/qwen3-14b/*.npz $O/teachers/qwen3-14b/ 2>/dev/null ;;
   ext)   run qrrteach || echo "reranker teachers not built: distill_rr is skipped" | tee -a $LOG   # CPU, from cached scores
          run qscreen || RC=1
          [ $RC = 0 ] && { run qext --backbone $QARG || RC=1; }

@@ -223,6 +223,23 @@ def cmd_trecdl(cfg, args):
     _print(build(cfg, args.src, sys.stdin.buffer))
 
 
+def cmd_qllm(cfg, args):
+    from rerank.models.backbone import pick_device
+    from rerank.q.llmteach import Teacher, score_split
+    t = Teacher(pick_device())
+    for s in args.splits:
+        for shuf in ((False, True) if args.shuffle else (False,)):
+            _print(score_split(cfg, t, s, args.pools_from, shuf, args.limit))
+
+
+def cmd_qlatency(cfg, args):
+    from rerank.models.backbone import pick_device, pick_dtype
+    from rerank.models.frozen import load_frozen
+    from rerank.q.latency import run
+    device = pick_device()
+    _print(run(cfg, load_frozen(cfg.backbone, device, pick_dtype(cfg.backbone.dtype, device)), device, args.split))
+
+
 def cmd_qtrain(cfg, args):
     from rerank.data.splits import build_qtrain
     _print(build_qtrain(cfg, args.n, args.pairs, args.seed, args.name))
@@ -478,6 +495,12 @@ def main(argv=None) -> None:
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qreport)
     s = sub.add_parser("trecdl", help="TREC DL 2021-23 splits; msmarco_v2_passage.tar is read from stdin")
     s.add_argument("--src", type=Path, required=True); s.set_defaults(fn=cmd_trecdl)
+    s = sub.add_parser("qllm", help="local LLM decision teacher (Qwen3-14B): count distribution per pool (G3)")
+    s.add_argument("splits", nargs="+"); s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512")
+    s.add_argument("--shuffle", action="store_true", help="also score each pool with its passages shuffled")
+    s.add_argument("--limit", type=int); s.set_defaults(fn=cmd_qllm)
+    s = sub.add_parser("qlatency", help="per-query reranking latency at depth 20/50/100 + decision-head cost (G13/G14)")
+    s.add_argument("--split", default="dl19"); s.set_defaults(fn=cmd_qlatency)
     s = sub.add_parser("qtrain", help="LayaRanker-Q training sample: N train58 queries x up to P pairs")
     s.add_argument("--n", type=int, default=12000); s.add_argument("--pairs", type=int, default=32)
     s.add_argument("--seed", type=int, default=13); s.add_argument("--name", default="qtrain", choices=("qtrain", "qtrain58", "qtrain100"))

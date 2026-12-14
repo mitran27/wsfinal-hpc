@@ -29,6 +29,11 @@ if [[ " $QSPLITS " == *" extra "* ]] && [ ! -s $W/work/external/scifact/passages
   echo "STOPPED: transfer splits missing; upload xbundle.zip and unzip it into $W/work (see README)" | tee -a $LOG; exit 7; fi
 RC=0
 for s in $QSPLITS; do
+  if [ $s = latency ]; then
+    rerank $ARGS qlatency 2>&1 | grep -v -i warn | tee -a $LOG
+    [ ${PIPESTATUS[0]} = 0 ] || { RC=1; break; }
+    mkdir -p $O/latency; cp $W/work/latency/*.json $O/latency/ 2>/dev/null; continue
+  fi
   rerank $ARGS encode $s 2>&1 | grep -v -i warn | tee -a $LOG
   [ ${PIPESTATUS[0]} = 0 ] || { RC=1; break; }
 done

@@ -103,15 +103,23 @@ class STCrossEncoder:
             m.to(device, dtype).eval()
         self.device = device
         self.max_length = cfg.max_length
-        self.hidden_size = H
+        # multi-layer variant (backbone.layers = "14,21"): the [CLS] state of those encoder layers is appended to h_i
+        # (G7: is the head starved of input?); r_i and the first H columns are exactly the single-layer cache's
+        self.layers = [int(x) for x in cfg.layers.split(",") if x.strip()] if getattr(cfg, "layers", "") else []
+        if any(not 1 <= x <= config.num_hidden_layers for x in self.layers):
+            raise ValueError(f"backbone.layers {self.layers}: the encoder has {config.num_hidden_layers} layers")
+        self.hidden_size = H * (1 + len(self.layers))
 
     @torch.inference_mode()
     def score_pairs(self, queries: list[str], passages: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
         enc = self.tok(queries, passages, padding=True, truncation=True,
                        max_length=self.max_length, return_tensors="pt").to(self.device)
-        cls = self.model(**enc).last_hidden_state[:, 0]
+        out = self.model(**enc, output_hidden_states=bool(self.layers))
+        cls = out.last_hidden_state[:, 0]
         h = self.norm(torch.nn.functional.gelu(self.dense(cls)))
         r = self.out(h)[:, 0]
+        if self.layers:                                         # hidden_states[0] is the embedding output
+            h = torch.cat([h] + [out.hidden_states[x][:, 0] for x in self.layers], -1)
         return h.float().cpu(), r.float().cpu()
 
 
