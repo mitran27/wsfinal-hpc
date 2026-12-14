@@ -232,6 +232,12 @@ def cmd_qllm(cfg, args):
             _print(score_split(cfg, t, s, args.pools_from, shuf, args.limit))
 
 
+def cmd_qapi(cfg, args):
+    from rerank.q.apiteach import score_split
+    for s in args.splits:
+        _print(score_split(cfg, args.model, s, args.pools_from, args.limit, args.workers))
+
+
 def cmd_qlatency(cfg, args):
     from rerank.models.backbone import pick_device, pick_dtype
     from rerank.models.frozen import load_frozen
@@ -500,6 +506,10 @@ def main(argv=None) -> None:
     s.add_argument("splits", nargs="+"); s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512")
     s.add_argument("--shuffle", action="store_true", help="also score each pool with its passages shuffled")
     s.add_argument("--limit", type=int); s.set_defaults(fn=cmd_qllm)
+    s = sub.add_parser("qapi", help="API decision teacher via OpenRouter (Jev / Gemini Decision 1): count + any per pool")
+    s.add_argument("model", choices=["jev", "gemini"]); s.add_argument("splits", nargs="+")
+    s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512"); s.add_argument("--limit", type=int)
+    s.add_argument("--workers", type=int, default=8); s.set_defaults(fn=cmd_qapi)
     s = sub.add_parser("qlatency", help="per-query reranking latency at depth 20/50/100 + decision-head cost (G13/G14)")
     s.add_argument("--split", default="dl19"); s.set_defaults(fn=cmd_qlatency)
     s = sub.add_parser("qtrain", help="LayaRanker-Q training sample: N train58 queries x up to P pairs")
