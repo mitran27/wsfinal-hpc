@@ -10,8 +10,10 @@ candidate, so training can keep one representative per class). Relevant = grade 
     work/trecdl/neardupes.txt          NIST near-duplicate lines that name a candidate (as published)
     work/candidates/<split>.tsv        candidate file, official top-100 order, grade or -1
 
-Passage text comes from msmarco_v2_passage.tar read as a stream (70 gzipped jsonl files; a pid
-msmarco_passage_XX_OFFSET is the line at byte OFFSET of file XX), so nothing of the 20 GB corpus is stored.
+Passage text comes from msmarco_v2_passage.tar (70 gzipped jsonl files; a pid msmarco_passage_XX_OFFSET is the line
+at byte OFFSET of file XX), so nothing of the 20 GB corpus is stored. With a URL the tar is read by HTTP range requests:
+its member list first, then the members in parallel, each stopped at its last needed line and saved to
+work/trecdl/parts/ (private), so an interrupted run resumes per member. Without one it is read as a stream from stdin.
 """
 
 from __future__ import annotations
@@ -20,7 +22,10 @@ import gzip
 import json
 import re
 import tarfile
+import time
+import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import BinaryIO
 
@@ -91,7 +96,69 @@ def extract(corpus: BinaryIO, pids: set[str]) -> dict[str, str]:
     return out
 
 
-def build(cfg: Config, src: Path, corpus: BinaryIO) -> dict:
+def _get(url: str, start: int, end: int | None = None):
+    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{'' if end is None else end}"})
+    r = urllib.request.urlopen(req, timeout=120)
+    if r.status != 206:
+        raise IOError(f"range request not honoured (HTTP {r.status})")
+    return r
+
+
+def _members(url: str) -> list[tuple[str, int, int]]:
+    """(file name, data offset, size) of every regular member, from the tar headers alone."""
+    out, pos, total = [], 0, None
+    while True:
+        with _get(url, pos, pos + 511) as r:
+            total = total or int(r.headers["Content-Range"].rsplit("/", 1)[1])
+            h = r.read()
+        if len(h) < 512 or h == bytes(512):
+            return out
+        t = tarfile.TarInfo.frombuf(h, "utf-8", "surrogateescape")
+        if t.isfile():
+            out.append((Path(t.name).name.removesuffix(".gz"), pos + 512, t.size))
+        pos += 512 + (t.size + 511) // 512 * 512
+        if pos >= total:
+            return out
+
+
+def extract_url(url: str, pids: set[str], parts: Path, workers: int = 8) -> dict[str, str]:
+    by_file, out = _offsets(pids), {}
+    parts.mkdir(parents=True, exist_ok=True)
+    listing = parts / "members.json"                       # tar layout only (names, offsets, sizes)
+    if not listing.exists():
+        listing.write_text(json.dumps(_members(url)))
+    todo = [tuple(m) for m in json.loads(listing.read_text()) if m[0] in by_file]
+    print(f"[trecdl] {len(todo)} corpus files hold candidates", flush=True)
+
+    def one(m: tuple[str, int, int]) -> dict[str, str]:
+        name, off, size = m
+        part = parts / f"{name}.json"
+        if part.exists():
+            return json.loads(part.read_text(encoding="utf-8"))
+        for attempt in range(5):
+            try:
+                got: dict[str, str] = {}
+                with _get(url, off, off + size - 1) as r:
+                    _scan_member(r, by_file[name], got)
+                if len(got) != len(by_file[name]):
+                    raise IOError(f"{name}: {len(got)} of {len(by_file[name])} passages")
+                tmp = part.with_suffix(".tmp")
+                tmp.write_text(json.dumps(got), encoding="utf-8")
+                tmp.rename(part)
+                return got
+            except (OSError, zlib.error) as e:
+                print(f"[trecdl] {name}: attempt {attempt + 1} failed ({e}); retrying", flush=True)
+                time.sleep(10 * (attempt + 1))
+        raise IOError(f"{name}: could not be read")
+
+    with ThreadPoolExecutor(workers) as ex:
+        for m, got in zip(todo, ex.map(one, todo)):
+            out.update(got)
+            print(f"[trecdl] {m[0]}: {len(got):,} passages ({len(out):,} so far)", flush=True)
+    return out
+
+
+def build(cfg: Config, src: Path, corpus: BinaryIO | None = None, url: str | None = None) -> dict:
     """src holds <year>_queries.tsv, <year>.qrels.txt, <year>_passage_top100.txt.gz and neardupes.txt.gz."""
     pools, stats = {}, {}
     for split, year in YEARS.items():
@@ -100,7 +167,7 @@ def build(cfg: Config, src: Path, corpus: BinaryIO) -> dict:
         qids = sorted((q for q in qrels if q in top), key=io.qid_sort_key)
         pools[split] = {q: [io.Candidate(p, r, s, qrels[q].get(p, io.UNJUDGED)) for p, r, s in top[q]] for q in qids}
     pids = {c.pid for pool in pools.values() for cands in pool.values() for c in cands}
-    text = extract(corpus, pids)
+    text = extract_url(url, pids, cfg.work / "trecdl" / "parts") if url else extract(corpus, pids)
     missing = pids - text.keys()
     if missing:
         raise ValueError(f"{len(missing)} candidate passages not found in the corpus, e.g. {sorted(missing)[:3]}")

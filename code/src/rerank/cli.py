@@ -220,7 +220,7 @@ def cmd_seldev(cfg, args):
 def cmd_trecdl(cfg, args):
     import sys
     from rerank.data.trecdl import build
-    _print(build(cfg, args.src, sys.stdin.buffer))
+    _print(build(cfg, args.src, None if args.url else sys.stdin.buffer, args.url))
 
 
 def cmd_qllm(cfg, args):
@@ -493,8 +493,9 @@ def main(argv=None) -> None:
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
     s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qreport)
-    s = sub.add_parser("trecdl", help="TREC DL 2021-23 splits; msmarco_v2_passage.tar is read from stdin")
-    s.add_argument("--src", type=Path, required=True); s.set_defaults(fn=cmd_trecdl)
+    s = sub.add_parser("trecdl", help="TREC DL 2021-23 splits; msmarco_v2_passage.tar read by range requests from --url "
+                       "(parallel, resumes per file) or as a stream from stdin")
+    s.add_argument("--src", type=Path, required=True); s.add_argument("--url"); s.set_defaults(fn=cmd_trecdl)
     s = sub.add_parser("qllm", help="local LLM decision teacher (Qwen3-14B): count distribution per pool (G3)")
     s.add_argument("splits", nargs="+"); s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512")
     s.add_argument("--shuffle", action="store_true", help="also score each pool with its passages shuffled")
