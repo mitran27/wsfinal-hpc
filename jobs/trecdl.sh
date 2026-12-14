@@ -28,7 +28,8 @@ fi
 echo "TREC DL 2021-23 pools ready:"; cat $W/work/trecdl/stats.json
 if squeue -h -u $USER -n q0-gpu-b | grep -q . || [ -n "$(sacct -nX -u $USER -S now-3days -n q0-gpu-b -s CD,R,PD -o JobID 2>/dev/null)" ]; then
   echo "q0-gpu-b already submitted"
-else
+else                                              # inside a batch job: don't pass this job's Slurm settings on
+  for v in $(env | grep -oE '^(SBATCH|SLURM)_[A-Z_]*'); do unset $v; done
   bash jobs/qbatch.sh q0-gpu-b 3:00:00 ettin400:trecdl bgem3:trecdl qwen4b:trecdl ettin150:trecdl ettin1b:trecdl \
     qwen06:trecdl qwen8b:trecdl gtemb:trecdl ettin400ml:trecdl llm:pilot
 fi
