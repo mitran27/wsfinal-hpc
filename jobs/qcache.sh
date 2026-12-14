@@ -3,6 +3,8 @@
 #   bash jobs/qcache.sh <name> [splits]        name: qwen06 | qwen4b | qwen8b | ettin150 | ettin400 | ettin1b | bgem3 | gtemb
 #   transfer + dense/hybrid pools (needs the xbundle upload):  bash jobs/qcache.sh <name> extra   (tag q0-<name>-extra)
 #   AFTER=<jobid> makes the job wait for that job to finish OK.
+#   TREC DL 2021-23 dense-label pools (after jobs/trecdl.sh):  bash jobs/qcache.sh <name> trecdl   (tag q0-<name>-trecdl)
+#   the 12k training queries with their whole top-100 pool (G21):  bash jobs/qcache.sh <name> qtrain100
 #   the 58k training sample (data-size ablation):  bash jobs/qcache.sh ettin400 qtrain58   (job tag q0-<name>-qtrain58)
 # Default splits: seldev first (the backbone screen), then the eval splits, then the 12k-query training sample.
 source "$(dirname "$0")/env.sh"
@@ -19,6 +21,8 @@ case $NAME in
   *) echo "unknown backbone $NAME"; exit 1 ;;
 esac
 TAG=q0-$NAME; [ "$SPLITS" = qtrain58 ] && { TAG=q0-$NAME-qtrain58; case $NAME in qwen4b) T=10:00:00;; qwen8b) T=20:00:00;; qwen06) T=6:00:00;; *) T=4:00:00;; esac; }
+[ "$SPLITS" = trecdl ] && { TAG=q0-$NAME-trecdl; SPLITS="dl21 dl22 dl23"; T=1:00:00; }        # needs jobs/trecdl.sh first
+[ "$SPLITS" = qtrain100 ] && { TAG=q0-$NAME-qtrain100; case $NAME in qwen8b) T=12:00:00;; qwen4b) T=8:00:00;; *) T=3:00:00;; esac; }
 [ "$SPLITS" = extra ] && { TAG=q0-$NAME-extra; case $NAME in qwen8b) T=8:00:00;; qwen4b) T=5:00:00;; *) T=3:00:00;; esac; }
 squeue -h -u $USER -o '%j' | grep -qx "$TAG" && { echo "$TAG: already queued"; exit 0; }
 [ -f $W/out/$TAG/job.json ] && grep -q '"rc": 0' $W/out/$TAG/job.json && { echo "$TAG: already done"; exit 0; }

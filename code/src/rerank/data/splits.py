@@ -57,7 +57,7 @@ def _qrels(path: Path) -> dict[str, dict[str, int]]:
 
 def split_spec(cfg: Config, name: str) -> SplitSpec:
     d = cfg.data
-    if name in ("train58", "train500", "qtrain", "qtrain58"):     # training-query pools named by their qids file
+    if name in ("train58", "train500", "qtrain", "qtrain58", "qtrain100"):     # training-query pools named by their qids file
         return SplitSpec(name, d.queries_train, d.qrels_train, 1, cfg.splits_dir / f"{name}.qids")
     if name in TRAIN_POOL:
         return SplitSpec(name, d.queries_train, d.qrels_train, 1, cfg.splits_dir / f"{name}.qids")
@@ -69,6 +69,10 @@ def split_spec(cfg: Config, name: str) -> SplitSpec:
         return SplitSpec(name, d.queries_trec, d.qrels_dl19, 2)   # TREC DL: grades 2-3 relevant
     if name == "dl20":
         return SplitSpec(name, d.queries_trec, d.qrels_dl20, 2)
+    if name in ("dl21", "dl22", "dl23"):                         # TREC DL 2021-23, MS MARCO v2 (data/trecdl.py)
+        from rerank.data.trecdl import split_dir
+        x = split_dir(cfg, name)
+        return SplitSpec(name, x / "queries.tsv", x / "qrels.tsv", 2, x / "qids.txt")
     from rerank.data import extra                               # transfer / candidate-pool variants (eval only)
     if extra.is_external(name):
         x = extra.external_dir(cfg, name)
@@ -172,7 +176,8 @@ def build_qtrain(cfg: Config, n: int = 12000, pairs: int = 32, seed: int = 13, n
 
     Every judged positive in the BM25 top-100 pool is kept (a known positive when available); the rest are
     distractors drawn uniformly from the same pool; candidates stay in BM25 order. Writes candidates/qtrain.tsv
-    and splits/qtrain.qids (or <name>.tsv / <name>.qids; qtrain58 = every train58 query, n ignored).
+    and splits/qtrain.qids (or <name>.tsv / <name>.qids; qtrain58 = every train58 query, n ignored;
+    qtrain100 = the same 12k queries as qtrain with their whole train58 pool: run with a large `pairs`).
     """
     import random
 

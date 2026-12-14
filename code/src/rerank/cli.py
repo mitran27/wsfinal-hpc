@@ -217,6 +217,12 @@ def cmd_seldev(cfg, args):
     _print(build_seldev(cfg))
 
 
+def cmd_trecdl(cfg, args):
+    import sys
+    from rerank.data.trecdl import build
+    _print(build(cfg, args.src, sys.stdin.buffer))
+
+
 def cmd_qtrain(cfg, args):
     from rerank.data.splits import build_qtrain
     _print(build_qtrain(cfg, args.n, args.pairs, args.seed, args.name))
@@ -470,9 +476,11 @@ def main(argv=None) -> None:
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qext)
     s = sub.add_parser("q-report", help="LayaRanker-Q tables, tests and figures from exports (CPU)")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qreport)
+    s = sub.add_parser("trecdl", help="TREC DL 2021-23 splits; msmarco_v2_passage.tar is read from stdin")
+    s.add_argument("--src", type=Path, required=True); s.set_defaults(fn=cmd_trecdl)
     s = sub.add_parser("qtrain", help="LayaRanker-Q training sample: N train58 queries x up to P pairs")
     s.add_argument("--n", type=int, default=12000); s.add_argument("--pairs", type=int, default=32)
-    s.add_argument("--seed", type=int, default=13); s.add_argument("--name", default="qtrain", choices=("qtrain", "qtrain58"))
+    s.add_argument("--seed", type=int, default=13); s.add_argument("--name", default="qtrain", choices=("qtrain", "qtrain58", "qtrain100"))
     s.set_defaults(fn=cmd_qtrain)
     s = sub.add_parser("densemine", help="dense hard negatives: bi-encoder top-K over the course collection")
     s.add_argument("split", help="training candidates file under candidates/, e.g. train58")

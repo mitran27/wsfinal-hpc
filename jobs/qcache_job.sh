@@ -19,6 +19,12 @@ if [[ " $QSPLITS " == *" qtrain58 "* ]]; then    # the 58k sample (every train58
   ( flock 9; [ -s $W/work/candidates/qtrain58.tsv ] || rerank qtrain --name qtrain58 2>&1 | tee -a $LOG ) 9>$W/work/candidates/.qtrain58.lock
   cmp -s $W/work/splits/qtrain58.qids $R/ids/qtrain58.qids || { echo "STOPPED: qtrain58 sample differs from ids/qtrain58.qids" | tee -a $LOG; exit 7; }
 fi
+if [[ " $QSPLITS " == *" qtrain100 "* ]]; then   # the same 12k queries as qtrain, every candidate of their train58 pool
+  ( flock 9; [ -s $W/work/candidates/qtrain100.tsv ] || rerank qtrain --name qtrain100 --pairs 1000 2>&1 | tee -a $LOG ) 9>$W/work/candidates/.qtrain100.lock
+  cmp -s $W/work/splits/qtrain100.qids $R/ids/qtrain.qids || { echo "STOPPED: qtrain100 queries differ from ids/qtrain.qids" | tee -a $LOG; exit 7; }
+fi
+if [[ " $QSPLITS " == *" dl21 "* ]] && [ ! -s $W/work/trecdl/stats.json ]; then
+  echo "STOPPED: TREC DL 2021-23 pools missing; run bash jobs/trecdl.sh on the login node first" | tee -a $LOG; exit 7; fi
 if [[ " $QSPLITS " == *" extra "* ]] && [ ! -s $W/work/external/scifact/passages.tsv ]; then
   echo "STOPPED: transfer splits missing; upload xbundle.zip and unzip it into $W/work (see README)" | tee -a $LOG; exit 7; fi
 RC=0

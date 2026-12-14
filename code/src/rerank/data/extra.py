@@ -55,6 +55,9 @@ def external_dir(cfg: Config, split: str) -> Path:
 
 def collection_path(cfg: Config, split: str) -> Path:
     """The passage file a split's candidates point into."""
+    if split in ("dl21", "dl22", "dl23"):
+        from rerank.data.trecdl import split_dir
+        return split_dir(cfg, split) / "passages.tsv"
     return external_dir(cfg, split) / "passages.tsv" if is_external(split) else cfg.data.collection
 
 
