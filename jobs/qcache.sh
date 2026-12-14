@@ -29,7 +29,8 @@ TAG=q0-$NAME; [ "$SPLITS" = qtrain58 ] && { TAG=q0-$NAME-qtrain58; case $NAME in
 [ "$SPLITS" = latency ] && { TAG=q0-$NAME-latency; T=1:00:00; }        # G13/G14: per-query cost at depth 20/50/100 + head cost
 [ "$SPLITS" = qtrain100 ] && { TAG=q0-$NAME-qtrain100; case $NAME in qwen8b) T=12:00:00;; qwen4b) T=8:00:00;; *) T=3:00:00;; esac; }
 [ "$SPLITS" = extra ] && { TAG=q0-$NAME-extra; case $NAME in qwen8b) T=8:00:00;; qwen4b) T=5:00:00;; *) T=3:00:00;; esac; }
+[ -f $W/out/$TAG/job.json ] && grep -q '"rc": 0' $W/out/$TAG/job.json && { echo "$TAG: already done" >&2; exit 0; }
+[ -n "$QPRINT" ] && { echo "cache|$TAG|$SETS backbone.max_length=512|$SPLITS"; exit 0; }   # step for jobs/qbatch.sh
 squeue -h -u $USER -o '%j' | grep -qx "$TAG" && { echo "$TAG: already queued"; exit 0; }
-[ -f $W/out/$TAG/job.json ] && grep -q '"rc": 0' $W/out/$TAG/job.json && { echo "$TAG: already done"; exit 0; }
 ID=$(sbatch --parsable -J $TAG --time=$T ${AFTER:+--dependency=afterok:$AFTER --kill-on-invalid-dep=yes} --export=ALL,TAG=$TAG,QSETS="$SETS backbone.max_length=512",QSPLITS="$SPLITS" $R/jobs/qcache.sbatch) \
   && echo "$TAG -> job $ID ($T, splits: $SPLITS)"
