@@ -45,11 +45,34 @@ def pools_for(cfg: Config, split: str, backbone_tag: str, limit: int | None) -> 
     return out[:limit] if limit else out
 
 
+def _local_snapshot(snapshot_download) -> Path:
+    """The cached model folder. A download restricted to the model files (no README/LICENSE) is 'incomplete' to
+    huggingface_hub offline, so fall back to refs/main when the weights and configs are all there."""
+    try:
+        return Path(snapshot_download(MODEL, local_files_only=True))
+    except Exception as e:                                               # noqa: BLE001 -- IncompleteSnapshotError etc.
+        from huggingface_hub.constants import HF_HUB_CACHE
+        repo = Path(HF_HUB_CACHE) / ("models--" + MODEL.replace("/", "--"))
+        ref = repo / "refs" / "main"
+        root = repo / "snapshots" / (ref.read_text().strip() if ref.exists() else "")
+        idx = root / "model.safetensors.index.json"
+        need = ["config.json", "tokenizer_config.json"]
+        if idx.exists():
+            need += sorted(set(json.loads(idx.read_text())["weight_map"].values()))
+        else:
+            need += ["model.safetensors"]
+        missing = [f for f in need if not (root / f).exists()]
+        if not ref.exists() or missing:
+            raise RuntimeError(f"{MODEL} is not fully cached (missing: {missing[:5]})") from e
+        print(f"[{NAME}] using cached weights in {root.name} (snapshot lacks only non-model files)", flush=True)
+        return root
+
+
 class Teacher:
     def __init__(self, device: torch.device) -> None:
         from huggingface_hub import snapshot_download
         from transformers import AutoModelForCausalLM, AutoTokenizer
-        root = Path(snapshot_download(MODEL, local_files_only=True))   # fetched on the login node (jobs/qllm.sh)
+        root = _local_snapshot(snapshot_download)                        # fetched beforehand (compute nodes are offline)
         self.revision = root.name                                       # snapshot folder = commit hash
         self.tok = AutoTokenizer.from_pretrained(root)
         dtype = torch.bfloat16 if device.type == "cuda" else torch.float32   # bf16 is very slow on CPU (smoke runs)
