@@ -12,6 +12,7 @@
 #   bash jobs/qstage.sh rank <backbone> [qtrain58]  the candidate-aware ranker arm (attn_rank) on a backbone whose other
 #            heads exist (they are skipped, resume) + its report -> out/q5-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh llm pilot|full             local Qwen3-14B decision teacher (count distribution per pool, A100) -> out/qt-qwen14b[-pilot]
+#   bash jobs/qstage.sh dense <backbone> [teacher ...]  main experiment on dense TREC DL labels (CPU) -> out/q7-<backbone>[-teachers]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results
 #   AFTER=<jobid[:jobid]> makes the job wait for those jobs to finish OK (the input checks are then skipped).
 # Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
@@ -27,7 +28,7 @@ feat() { case $1 in ettin400) echo ettin-reranker-400m-v1-L512;; ettin150) echo 
                     ettin400ml) echo ettin-reranker-400m-v1-L512-ml14-21;;
                     stack) echo stack-ettin400-qwen4b;; stack2) echo stack-ettin400-bgem3;; *) return 1;; esac; }
 has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # stacks are built inside their own jobs
-TR=${3:-qtrain}; [ "$1" = teach ] && TR=qtrain; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
+TR=${3:-qtrain}; case $1 in teach|dense|llm) TR=qtrain;; esac; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
 NEED=c1949db      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
 NEED_EXT=7402841  # ext (teaching) and apply jobs: the anchored final head (teaching + its model folder)
 submit() {  # tag time stage arg
@@ -75,6 +76,9 @@ case $1 in
          D=$f; [ "$TR" = qtrain ] || D=$f+$TR
          [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }
          submit q5-$2$SUF 4:00:00 heads $f ;;
+  dense) f=$(feat $2) || { echo "usage: qstage.sh dense <backbone> [teacher ...]"; exit 1; }   # main experiment (CPU)
+         for s in dl21 dl22 dl23 dl19 dl20 calib seldev; do has $f $s || [ -n "$AFTER" ] || { echo "$2: no $s cache yet"; exit 1; }; done
+         T="${*:3}"; submit q7-$2${T:+-${T// /-}} 6:00:00 dense "$f $T" ;;
   report) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b bgem3 gtemb stack" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
            [ -f $W/work/q/$f/labels_summary.json ] || { echo "$b: no heads yet"; continue; }

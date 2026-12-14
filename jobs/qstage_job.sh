@@ -57,6 +57,8 @@ case $QSTAGE in
          ( cd $W/work/q && find "$QARG" "$QARG+qtrain58" \( -name 'x-*.npz' -o -name '*-dense.npz' -o -name '*-hybrid.npz' \
              -o -name '*@*.npz' -o -name apply.json \) 2>/dev/null | while read -r f; do mkdir -p "$O/q/$(dirname "$f")"; cp "$f" "$O/q/$f"; done )
          report_all ;;
+  dense) set -- $QARG; run qdense "$1" --teachers "${@:2}" || RC=1        # main experiment (CPU)
+         mkdir -p $O/dense/$1; cp $W/work/dense/$1/{results.json,tables.md,train.log} $O/dense/$1/ 2>/dev/null ;;
   report) report_all ;;
   nostack) echo "STOPPED: the stacked features $QARG were not built (see above)" | tee -a $LOG; RC=1 ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;
