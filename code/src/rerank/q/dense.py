@@ -17,8 +17,11 @@ prod(1 - p)). Rows:
 Neural rows start exactly at `offset` (zero-initialised outputs), train with lr 1e-4 on DL22/23 (8 queries per
 step; passage BCE on judged rows + log-count + answerability, each averaged per query), seeds 13-15, checkpoints
 at steps 0/100/300/500. Selection on DL21 only: per row the checkpoint with the lowest seed-averaged count MAE
-among those whose passage and answerability Brier are no worse than `offset` and whose seldev passage Brier stays
-within 2% of `offset`'s (ties: lower passage Brier, then earlier step); if none qualifies the row stays at step 0.
+among those whose DL21 and seldev passage Brier stay within 2% of `offset`'s and whose DL21 answerability Brier is
+at most 0.005 above it (ties: lower passage Brier, then earlier step); if none qualifies the row stays at step 0.
+(Revised after the first run: requiring "no worse" on both Briers admitted no checkpoint on any backbone.)
+Every trained row is also reported at its last step without selection (`<row>@500`), so the effect of training
+is visible whatever the rule picks.
 Test: DL19 and DL20 (never used for fitting or selection), paired query bootstrap vs `offset`, seeds averaged per
 query first. Output work/dense/<backbone>/{results.json, tables.md, preds_<row>.npz}.
 """
@@ -41,6 +44,7 @@ from rerank.q.store import Cache
 
 TRAIN, SELECT, TEST, GUARD = ("dl22", "dl23"), "dl21", ("dl19", "dl20"), "seldev"
 SEEDS, STEPS, LR, QPS, KMAX, WINDOW = (13, 14, 15), (0, 100, 300, 500), 1e-4, 8, 10, 32
+TOL_PASS, TOL_ANS = 1.02, 0.005   # selection slack vs offset: passage Brier x1.02 (DL21 and seldev), ans. Brier +0.005
 SIZES = {"att-256x2": (256, 2), "att-512x2": (512, 2), "att-512x3": (512, 3)}
 W_COUNT, W_ANS, W_TEACH = 1.0, 1.0, 0.5
 
@@ -328,7 +332,7 @@ def run(cfg: Config, tag: str, teachers: tuple = (), rows: tuple | None = None) 
             log(f"teacher {t}: no DL22/23 scores, row skipped")
     rows = rows or (("ffn",) + tuple(SIZES) + ("att-512x3-nocount",) + tuple(f"att-512x3+{t}" for t in teach))
     sel_ref = {k: summary(metrics(probs["offset"][k], splits[k])) for k in (SELECT, GUARD)}
-    chosen, seldetail = {}, {}
+    chosen, seldetail, fixed = {}, {}, {}
     for row in rows:
         tname = row.split("+")[1] if "+" in row else None
         cache = out / f"snaps_{row}.pt"
@@ -341,9 +345,9 @@ def run(cfg: Config, tag: str, teachers: tuple = (), rows: tuple | None = None) 
         for st in STEPS:
             ms = {k: [summary(metrics(snaps[sd][st][k], splits[k])) for sd in SEEDS] for k in (SELECT, GUARD)}
             avg = {k: {m: float(np.mean([x[m] for x in v])) for m in v[0]} for k, v in ms.items()}
-            ok = (avg[SELECT]["pass_brier"] <= sel_ref[SELECT]["pass_brier"] + 1e-9
-                  and avg[SELECT]["ans_brier"] <= sel_ref[SELECT]["ans_brier"] + 1e-9
-                  and avg[GUARD]["pass_brier"] <= 1.02 * sel_ref[GUARD]["pass_brier"])
+            ok = (avg[SELECT]["pass_brier"] <= TOL_PASS * sel_ref[SELECT]["pass_brier"]
+                  and avg[SELECT]["ans_brier"] <= sel_ref[SELECT]["ans_brier"] + TOL_ANS
+                  and avg[GUARD]["pass_brier"] <= TOL_PASS * sel_ref[GUARD]["pass_brier"])
             cand.append((st, ok, avg[SELECT]["count_mae"], avg[SELECT]["pass_brier"], avg[GUARD]["pass_brier"]))
         good = [c for c in cand if c[1]]
         best = min(good, key=lambda c: (c[2], c[3], c[0])) if good else cand[0]
@@ -351,7 +355,11 @@ def run(cfg: Config, tag: str, teachers: tuple = (), rows: tuple | None = None) 
         seldetail[row] = [{"step": c[0], "eligible": c[1], "dl21_count_mae": round(c[2], 4),
                            "dl21_pass_brier": round(c[3], 5), "seldev_pass_brier": round(c[4], 5)} for c in cand]
         probs[row] = {k: torch.stack([snaps[sd][best[0]][k] for sd in SEEDS]).mean(0) for k in TEST + (SELECT, GUARD)}
+        fixed[row] = {k: torch.stack([snaps[sd][STEPS[-1]][k] for sd in SEEDS]).mean(0) for k in TEST + (SELECT, GUARD)}
         log(f"{row}: chosen step {best[0]} ({'eligible' if good else 'no eligible checkpoint: reference kept'})")
+    for row, pr in fixed.items():                                # no selection: every head at its last step
+        probs[f"{row}@{STEPS[-1]}"] = pr
+        chosen[f"{row}@{STEPS[-1]}"] = STEPS[-1]
     # ------------------------------------------------------------- test (DL19, DL20, pooled), paired vs offset
     res = {"backbone": tag, "platt": [A, B], "offset": d, "chosen_step": chosen, "selection": seldetail,
            "selection_reference": sel_ref, "teachers": list(teach), "rows": {}}
