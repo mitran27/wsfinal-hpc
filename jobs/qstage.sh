@@ -61,7 +61,7 @@ case $1 in
   retrain) for b in $([ "$2" = all ] && echo "ettin400 qwen4b ettin1b ettin150 qwen06 qwen8b" || echo $2); do
            f=$(feat $b) || { echo "unknown backbone $b"; exit 1; }
            has $f $TR || [ -n "$AFTER" ] || { echo "$b: no $TR cache yet (run qcache.sh)"; continue; }
-           submit q6-$b$SUF 10:00:00 heads $f; done ;;
+           submit q6-$b$SUF $([ "$TR" = qtrain ] && echo 10:00:00 || echo 20:00:00) heads $f; done ;;   # 58k sample: ~12-20 h sequential
   teach) SPL=${2:-"qtrain calib seldev"}; H=4:00:00; [[ "$SPL" == *qtrain58* ]] && H=16:00:00; [ "$SPL" = extra ] && H=5:00:00
          for t in laya laya-typed; do submit qt-$t$([ "$SPL" = "qtrain calib seldev" ] || echo "-${SPL// /-}") $H teach "$t $SPL"; done ;;
   ext)   f=$(feat $2) || { echo "usage: qstage.sh ext <backbone> [qtrain58]"; exit 1; }
