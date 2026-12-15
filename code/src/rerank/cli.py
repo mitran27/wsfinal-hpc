@@ -232,6 +232,12 @@ def cmd_qllm(cfg, args):
             _print(score_split(cfg, t, s, args.pools_from, shuf, args.limit))
 
 
+def cmd_qexport(cfg, args):
+    from pathlib import Path
+    from rerank.q.llmteach import export_pools
+    _print(export_pools(cfg, args.splits, args.pools_from, args.shuffle, Path(args.out)))
+
+
 def cmd_qdense(cfg, args):
     from rerank.q.dense import run
     _print(run(cfg, args.backbone, tuple(args.teachers)))
@@ -516,6 +522,10 @@ def main(argv=None) -> None:
     s.add_argument("splits", nargs="+"); s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512")
     s.add_argument("--shuffle", action="store_true", help="also score each pool with its passages shuffled")
     s.add_argument("--limit", type=int); s.set_defaults(fn=cmd_qllm)
+    s = sub.add_parser("qexport", help="LLM-teacher pools with text for the Modal teachers (same pools as qllm)")
+    s.add_argument("splits", nargs="+"); s.add_argument("--pools-from", default="ettin-reranker-400m-v1-L512")
+    s.add_argument("--shuffle", nargs="*", default=[]); s.add_argument("--out", required=True)
+    s.set_defaults(fn=cmd_qexport)
     s = sub.add_parser("qdense", help="main experiment: decision heads on dense TREC DL labels (DL22/23 fit, DL21 "
                        "selection, DL19/20 test) vs calibration and score-only controls; optional teacher rows")
     s.add_argument("backbone"); s.add_argument("--teachers", nargs="*", default=[]); s.set_defaults(fn=cmd_qdense)

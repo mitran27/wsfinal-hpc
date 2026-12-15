@@ -155,3 +155,27 @@ def score_split(cfg: Config, teacher: Teacher, split: str, backbone_tag: str, sh
         meta["mean_expected_count"], meta["mean_judged_count"] = round(float(exp.mean()), 2), round(float(n_rel.mean()), 2)
     (out_dir / f"{name}.json").write_text(json.dumps(meta, indent=2))
     return meta
+
+
+def export_pools(cfg: Config, splits: list[str], backbone_tag: str, shuffle: list[str], path: Path) -> dict:
+    """Pools with their text for an off-cluster teacher (experiments/A100/modal/teach.py): one JSON line per pool
+    {split, qid, query, pids, passages, n_rel}, the same pools and prompt order as score_split. n_rel = judged relevant
+    passages in the pool (TREC: grade >= threshold), so the teacher's quality can be read without the qrels."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    n = {}
+    with open(path, "w") as f:
+        for split in list(splits) + [s + "-shuf" for s in shuffle]:
+            base = split.removesuffix("-shuf")
+            pools = pools_for(cfg, base, backbone_tag, None)
+            if split.endswith("-shuf"):
+                rng = random.Random(13)
+                pools = [(q, rng.sample(p, len(p))) for q, p in pools]
+            spec = split_spec(cfg, base)
+            queries, qrels, thr = spec.queries(), spec.qrels() or {}, spec.threshold
+            text = io.load_collection(collection_path(cfg, base), {p for _, ps in pools for p in ps})
+            for q, ps in pools:
+                f.write(json.dumps({"split": split, "qid": q, "query": queries[q], "pids": ps,
+                                    "passages": [text[p] for p in ps],
+                                    "n_rel": int(sum(qrels.get(q, {}).get(p, 0) >= thr for p in ps))}) + "\n")
+            n[split] = len(pools)
+    return {"path": str(path), "pools": n, "pools_from": backbone_tag, "bytes": path.stat().st_size}

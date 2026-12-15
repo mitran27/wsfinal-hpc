@@ -374,6 +374,11 @@ def run(cfg: Config, tag: str, teachers: tuple = (), rows: tuple | None = None) 
                               "pooled": bootstrap(pooled[m], bpooled[m])}
                           for m in ("count_ae", "pass_brier", "ans_brier", "f1")}
         r["dl21"] = summary(metrics(pr[SELECT], splits[SELECT]))
+        twin = row.split("+")[0] + (row[row.index("@"):] if "@" in row else "") if "+" in row else None
+        if twin in probs:                                        # teacher row vs the same head without the teacher
+            tm = {k: metrics(probs[twin][k], splits[k]) for k in TEST}
+            r["vs_twin"] = {"twin": twin, **{m: bootstrap(pooled[m], np.concatenate([tm[k][m] for k in TEST]))
+                                             for m in ("count_ae", "pass_brier", "ans_brier", "f1")}}
         res["rows"][row] = r
         np.savez_compressed(out / f"preds_{row}.npz", **{k: pr[k].numpy() for k in TEST})
     res["seconds"] = round(time.time() - t0, 1)
@@ -389,12 +394,19 @@ def tables(res: dict) -> str:
          "Test = DL19 + DL20 (pooled), seeds averaged per query; differences vs `offset` with 95% paired bootstrap.", "",
          "| row | step | count MAE | signed | passage Brier | ans. Brier | F1 | mean k | ΔMAE [95% CI] | ΔF1 [95% CI] |",
          "|---|---|---|---|---|---|---|---|---|---|"]
+    ci = lambda x: f"{x['diff']:+.3f} [{x['lo']:+.3f}, {x['hi']:+.3f}]"
     for row, r in res["rows"].items():
         p, v = r["pooled"], r["vs_offset"]
-        ci = lambda x: f"{x['diff']:+.3f} [{x['lo']:+.3f}, {x['hi']:+.3f}]"
         L.append(f"| {row} | {res['chosen_step'].get(row, '-')} | {p['count_mae']:.3f} | {p['count_signed']:+.3f} | "
                  f"{p['pass_brier']:.4f} | {p['ans_brier']:.4f} | {p['f1']:.3f} | {p['mean_k']:.2f} | "
                  f"{ci(v['count_ae']['pooled'])} | {ci(v['f1']['pooled'])} |")
+    tw = {row: r["vs_twin"] for row, r in res["rows"].items() if "vs_twin" in r}
+    if tw:
+        L += ["", "Teacher vs the same head without it (pooled DL19+20, 95% paired bootstrap; negative ΔMAE = better):", "",
+              "| row | twin | ΔMAE [95% CI] | ΔF1 [95% CI] | Δpassage Brier [95% CI] |", "|---|---|---|---|---|"]
+        ci4 = lambda x: f"{x['diff']:+.4f} [{x['lo']:+.4f}, {x['hi']:+.4f}]"
+        for row, v in tw.items():
+            L.append(f"| {row} | {v['twin']} | {ci(v['count_ae'])} | {ci(v['f1'])} | {ci4(v['pass_brier'])} |")
     L += ["", "Per year (count MAE / F1):", "", "| row | DL19 | DL20 | DL21 (selection) |", "|---|---|---|---|"]
     for row, r in res["rows"].items():
         L.append(f"| {row} | {r['dl19']['count_mae']:.3f} / {r['dl19']['f1']:.3f} | "
