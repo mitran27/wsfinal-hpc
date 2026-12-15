@@ -306,11 +306,14 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
     init = {"alpha0": a0, "beta0": b0, "pool_rate": pool_rate, "r_mean": float(tr.r.mean()), "r_std": float(tr.r.std())}
     write_json(qdir(cfg, tag) / "init.json", init)
     summary = {}
-    for v in variants:
+    only = [x for x in __import__("os").environ.get("RERANK_Q_VARIANTS", "").split(",") if x]   # e.g. long qtrain58
+    for v in variants:                                                   # retrains: train only these arms, keep the rest
         for seed in SEEDS:
             done = _finished(cfg, tag, f"labels-{v}-s{seed}", caches)
             if done is not None:
                 summary[done["model"]] = done
+                continue
+            if only and v not in only:
                 continue
             best = None
             for lr, wa in [(lr, wa) for lr in LRS for wa in (W_ANCHORS if v in ANCHOR else (None,))]:
