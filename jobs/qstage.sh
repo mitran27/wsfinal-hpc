@@ -33,7 +33,8 @@ has() { [[ $1 == stack-* ]] || [ -s $W/work/features/$1/$2/scores.npy ]; }   # s
 TR=${3:-qtrain}; case $1 in teach|dense|drank|llm) TR=qtrain;; esac; SUF=$([ "$TR" = qtrain ] || echo "-$TR")
 NEED=c1949db      # head/ext/apply jobs finished on code older than this are redone; finished models are reused (resume)
 NEED_EXT=7402841  # ext (teaching) and apply jobs: the anchored final head (teaching + its model folder)
-submit() {  # tag time stage arg
+submit() {  # tag time stage arg   (QTIME=<h:mm:ss> overrides the time limit, capped at the partition's)
+  set -- "$1" "${QTIME:-$2}" "$3" "$4"
   squeue -h -u $USER -o '%j' | grep -qx "$1" && { echo "$1: already queued"; return; }
   if [ -f $W/out/$1/job.json ] && grep -q '"rc": 0' $W/out/$1/job.json; then
     local c; c=$(grep -o '"code": "[0-9a-f]*"' $W/out/$1/job.json | cut -d'"' -f4)
