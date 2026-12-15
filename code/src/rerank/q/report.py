@@ -25,6 +25,10 @@ A10 the other rerankers teaching the same behaviour (distill_rr vs cont_dec, T2 
 distill_rr). A12 / A13 two-parameter recalibration of attn_indep_dec (shift + temperature fitted on calib,
 rows "<model>+scale") vs shift only, on the T1 / T2 metrics. Stacked backbones (rerank.q.stack: [h_A ; h_B ; z_B], ranking A's): S1 / S2 the stacked decision head vs
 reranker A's own (same ranking, same pools; rows "<A>/labels-attn_indep_dec-s*") on the T1 / T2 metrics.
+A22-A30 query-conditioning ablation (rerank.q.qfeat; extension, outside Holm): attn_anchor_dec with its [SET] conditioned
+on a frozen query embedding (_qe) vs attn_anchor_dec (A22 F1, A23 Brier, A24 count error) and vs the same head fed a
+deranged query's embedding (_qx, capacity-matched control; A25 / A26); scalar query statistics (_qs; A27 / A28); A29 / A30
+evidence sensitivity, P(answerable) with minus without the best relevant passage on the same query (zpos - zero).
 A18 / A19 Laya teaching the anchored head (distill_dec vs cont_dec on attn_anchor_dec, T2 / T1 metrics); A20 / A21 the
 other rerankers teaching it. A14 Laya teaching the width-512 head on stacked backbones.
 The final architecture (attn_anchor_dec head, Laya teacher, seed ensemble; row "ens<n>-final"). It was the width-512
@@ -636,7 +640,16 @@ def build(cfg, tag: str) -> dict:
                                           "A18_f1_laya_teacher_anchored": ("distill_dec/attn_anchor_dec", "cont_dec/attn_anchor_dec", "sub", "f1_ef1", 1),
                                           "A19_brier_laya_teacher_anchored": ("distill_dec/attn_anchor_dec", "cont_dec/attn_anchor_dec", "ord", "brier_judged", -1),
                                           "A20_f1_reranker_teacher_anchored": ("distill_rr/attn_anchor_dec", "cont_dec/attn_anchor_dec", "sub", "f1_ef1", 1),
-                                          "A21_brier_reranker_teacher_anchored": ("distill_rr/attn_anchor_dec", "cont_dec/attn_anchor_dec", "ord", "brier_judged", -1)}.items():
+                                          "A21_brier_reranker_teacher_anchored": ("distill_rr/attn_anchor_dec", "cont_dec/attn_anchor_dec", "ord", "brier_judged", -1),
+                                          # query-conditioning ablation (rerank.q.qfeat): Q3 correct query embedding, Q2 deranged
+                                          # embedding (capacity-matched control), Q1 scalar query statistics, Q0 attn_anchor_dec
+                                          "A22_f1_query_emb": ("attn_anchor_dec_qe", "attn_anchor_dec", "sub", "f1_ef1", 1),
+                                          "A23_brier_query_emb": ("attn_anchor_dec_qe", "attn_anchor_dec", "ord", "brier_judged", -1),
+                                          "A24_count_query_emb": ("attn_anchor_dec_qe", "attn_anchor_dec", "sub", "count_abs_err", -1),
+                                          "A25_f1_query_vs_deranged": ("attn_anchor_dec_qe", "attn_anchor_dec_qx", "sub", "f1_ef1", 1),
+                                          "A26_brier_query_vs_deranged": ("attn_anchor_dec_qe", "attn_anchor_dec_qx", "ord", "brier_judged", -1),
+                                          "A27_f1_query_scalars": ("attn_anchor_dec_qs", "attn_anchor_dec", "sub", "f1_ef1", 1),
+                                          "A28_brier_query_scalars": ("attn_anchor_dec_qs", "attn_anchor_dec", "ord", "brier_judged", -1)}.items():
         da, db = {}, {}
         for s in ("dl19", "dl20"):
             da.update({f"{s}:{q}": v for q, v in seed_avg(a, s, kind, key).items()})
@@ -646,6 +659,24 @@ def build(cfg, tag: str) -> dict:
             diff = np.array([da[q] - db[q] for q in common])
             tests[name] = paired(diff) | {"a": a, "b": b, "metric": key, "pools": kind,
                                           "better_if": "negative" if sign < 0 else "positive"}
+    # evidence sensitivity: P(answerable) on the same query with vs without its best relevant passage (DL zpos vs zero);
+    # a head answering from the query rather than the pool would shrink this gap
+    gaps = {}
+    for arm in ("attn_anchor_dec", "attn_anchor_dec_qs", "attn_anchor_dec_qe", "attn_anchor_dec_qx"):
+        g = {}
+        for s in ("dl19", "dl20"):
+            zp, z0 = seed_avg(arm, s, "zpos", "a"), seed_avg(arm, s, "zero", "a")
+            g.update({f"{s}:{q}": zp[q] - z0[q] for q in set(zp) & set(z0)})
+        if g:
+            gaps[arm] = g
+    if gaps:
+        res["q_evidence_gap"] = {a: {"mean": float(np.mean(list(g.values()))), "queries": len(g)} for a, g in gaps.items()}
+        for name, a in (("A29_evidence_gap_query_emb", "attn_anchor_dec_qe"), ("A30_evidence_gap_query_scalars", "attn_anchor_dec_qs")):
+            if a in gaps and "attn_anchor_dec" in gaps:
+                common = sorted(set(gaps[a]) & set(gaps["attn_anchor_dec"]))
+                tests[name] = paired(np.array([gaps[a][q] - gaps["attn_anchor_dec"][q] for q in common])) | {
+                    "a": a, "b": "attn_anchor_dec", "metric": "a(zpos) - a(zero)", "pools": "zpos/zero",
+                    "better_if": "positive"}
     if tests:
         adj = holm({k: v["p"] for k, v in tests.items() if k in PRIMARY})
         for k in adj:

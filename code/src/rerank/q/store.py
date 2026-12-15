@@ -39,6 +39,7 @@ class Cache:
     """vectors.npy + scores.npy + pairs.tsv of one split, loaded into memory (or memory-mapped, RERANK_Q_MMAP=1)."""
 
     mmap, nonfinite = False, 0                                   # defaults for in-memory caches built by hand (predict)
+    qf = None                                                    # query features (rerank.q.qfeat.load), ablation only
 
     def __init__(self, directory: Path, device: torch.device | None = None) -> None:
         self.dir = Path(directory)
@@ -134,6 +135,12 @@ class Cache:
         grades = torch.from_numpy(self.grades)[idx].masked_fill(~valid, -1)
         out = {"feats": feats, "r": r, "valid": valid.to(device), "grades": grades.to(device), "idx": idx,
                "pools": pools}
+        if self.qf is not None:                               # per-pool query features (query-conditioning ablation)
+            missing = [p.qid for p in pools if p.qid not in self.qf["row"]]
+            if missing:
+                raise KeyError(f"{self.dir}: no query features for {len(missing)} pools, e.g. {missing[0]}")
+            qi = np.array([self.qf["row"][p.qid] for p in pools])
+            out["q"] = {k: torch.from_numpy(self.qf[k][qi]).to(device) for k in ("emb", "emb_x", "scal")}
         for name, arr in (extra or {}).items():               # per-row arrays (teacher targets etc.)
             t = torch.from_numpy(arr)[idx]
             out[name] = t.to(device)

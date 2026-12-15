@@ -61,6 +61,13 @@ case $QSTAGE in
          mkdir -p $O/dense/$1; cp $W/work/dense/$1/{results.json,tables.md,train.log} $O/dense/$1/ 2>/dev/null ;;
   drank) set -- $QARG; run qdrank "$1" "$2" || RC=1                        # dense candidate-aware ranking (CPU)
          mkdir -p "$O/drank/$1+$2"; cp "$W/work/drank/$1+$2"/{results.json,tables.md,train.log} "$O/drank/$1+$2/" 2>/dev/null ;;
+  query) run qfeat || RC=1                                # query features for every split this job reads (CPU, minutes)
+         cp $W/work/qfeat/summary.json $O/qfeat_summary.json 2>/dev/null
+         if [ $RC = 0 ]; then                                  # Q0 is reused if already trained (resume), Q1-Q3 are new
+           export RERANK_Q_VARIANTS=attn_anchor_dec,attn_anchor_dec_qs,attn_anchor_dec_qe,attn_anchor_dec_qx
+           run qheads --backbone $QARG || RC=1; unset RERANK_Q_VARIANTS; fi
+         mkdir -p "$O/q/$D"; cp -r "$W/work/q/$D"/labels-attn_anchor_dec* "$W/work/q/$D/labels_summary.json" "$O/q/$D/" 2>/dev/null
+         report_all "$D" ;;
   report) report_all ;;
   nostack) echo "STOPPED: the stacked features $QARG were not built (see above)" | tee -a $LOG; RC=1 ;;
   *) echo "unknown stage $QSTAGE" | tee -a $LOG; RC=2 ;;

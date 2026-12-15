@@ -282,6 +282,12 @@ def cmd_qpick(cfg, args):
     _print(pick_backbone(cfg))
 
 
+def cmd_qfeat(cfg, args):
+    from rerank.q import qfeat
+    from rerank.q.train import EVAL_SPLITS, TRAIN
+    print(qfeat.build(cfg, args.splits or [TRAIN, *EVAL_SPLITS]))
+
+
 def cmd_qheads(cfg, args):
     from rerank.models.backbone import pick_device
     from rerank.q.train import stage_labels
@@ -497,6 +503,8 @@ def main(argv=None) -> None:
     s.add_argument("--device", default="cpu"); s.add_argument("--out", type=Path); s.set_defaults(fn=cmd_qdecide)
     s = sub.add_parser("xbundle", help="build the transfer and dense/hybrid pool splits into one folder for upload")
     s.add_argument("dest", type=Path); s.set_defaults(fn=cmd_xbundle)
+    s = sub.add_parser("qfeat", help="query features for the query-conditioning ablation (bge-base embedding + IDF stats; CPU)")
+    s.add_argument("splits", nargs="*"); s.set_defaults(fn=cmd_qfeat)
     s = sub.add_parser("qheads", help="LayaRanker-Q stage 1: labels-only heads (3 arms x 3 seeds), select, export")
     s.add_argument("--backbone", default="auto"); s.set_defaults(fn=cmd_qheads)
     s = sub.add_parser("qteach", help="score a split with a Laya teacher in its native typed-question format")

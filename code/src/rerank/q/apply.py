@@ -19,7 +19,7 @@ import torch
 
 from rerank.config import Config
 from rerank.data.extra import EXTRA_SPLITS, is_external
-from rerank.q.head import QHead
+from rerank.q.head import QCOND, QHead
 from rerank.q.store import Cache, Pool, write_json
 from rerank.q.train import head_outputs, save_export, to_export
 
@@ -48,6 +48,8 @@ def _heads(cfg: Config, tag: str):
             continue
         for m in sorted(d.iterdir()):
             if (m / "head.pt").exists() and (m / "meta.json").exists():
+                if json.loads((m / "meta.json").read_text()).get("variant") in QCOND:
+                    continue                                     # query-conditioning ablation: in-domain splits only
                 yield m
 
 

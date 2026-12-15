@@ -65,7 +65,7 @@ def head_outputs(head: QHead, cache: Cache, pools, device, bs: int = 128) -> dic
         chunk = pools[i:i + bs]
         wins = [np.sort(np.argsort(-cache.r[p.rows], kind="stable")[:WINDOW]) for p in chunk]
         b = cache.batch([Pool(p.qid, p.kind, p.rows[w]) for p, w in zip(chunk, wins)], device)
-        o = head(b["feats"], b["r"], b["valid"])
+        o = head(b["feats"], b["r"], b["valid"], q=b.get("q"))
         alpha, beta = o["alpha"].float().cpu().numpy(), o["beta"].float().cpu().numpy()
         for j, (p, w) in enumerate(zip(chunk, wins)):
             m = len(w)
@@ -139,7 +139,7 @@ def _nan_probe(head: QHead, batch: dict, out: dict, hurdle: bool, teacher: bool)
         info["log_empty_max"] = float(le.max())
     try:
         with torch.autograd.detect_anomaly(check_nan=True):
-            o = head(batch["feats"], batch["r"], batch["valid"])
+            o = head(batch["feats"], batch["r"], batch["valid"], q=batch.get("q"))
             l, _, _, _ = objective(o, batch, 1, hurdle, teacher=teacher)
             l.backward()
         info["anomaly"] = "none on replay (dropout differs)"
@@ -175,7 +175,7 @@ def run(head: QHead, train: Cache, seldev: Cache, device, mode: str, lr: float, 
     for step in range(1, steps + 1):
         head.train()
         batch = train.batch(sampler.pools(QUERIES_PER_STEP), device, extra)
-        out = head(batch["feats"], batch["r"], batch["valid"])
+        out = head(batch["feats"], batch["r"], batch["valid"], q=batch.get("q"))
         loss, logs, h, t = objective(out, batch, 1, hurdle, teacher=teacher)
         if getattr(head, "variant", "") in ANCHOR:
             pen = anchor_penalty(head)
@@ -290,6 +290,9 @@ def load_caches(cfg: Config, tag: str, device) -> dict:
     for s in (TRAIN,) + EVAL_SPLITS:
         if (root / s / "scores.npy").exists():
             caches["qtrain" if s == TRAIN else s] = Cache(root / s, device if s == TRAIN else None)
+    from rerank.q import qfeat                                           # query-conditioning ablation (if built)
+    for s, c in caches.items():
+        c.qf = qfeat.load(cfg, TRAIN if s == "qtrain" else s)
     missing = [s for s in ("qtrain", "seldev", "calib") if s not in caches]
     if missing:
         raise FileNotFoundError(f"{root}: missing cached splits {[TRAIN if m == 'qtrain' else m for m in missing]}")
@@ -307,6 +310,10 @@ def stage_labels(cfg: Config, tag: str, device, variants=("attn_hurdle", "attn_i
     write_json(qdir(cfg, tag) / "init.json", init)
     summary = {}
     only = [x for x in __import__("os").environ.get("RERANK_Q_VARIANTS", "").split(",") if x]   # e.g. long qtrain58
+    from rerank.q.head import QCOND                                      # query-conditioned arms: only when asked for
+    variants = tuple(variants) + tuple(v for v in only if v in QCOND and v not in variants)
+    if any(v in QCOND for v in only) and any(c.qf is None for c in caches.values()):
+        raise FileNotFoundError("query-conditioned arms need rerank.q.qfeat for every split (rerank qfeat)")
     for v in variants:                                                   # retrains: train only these arms, keep the rest
         for seed in SEEDS:
             done = _finished(cfg, tag, f"labels-{v}-s{seed}", caches)

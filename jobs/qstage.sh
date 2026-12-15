@@ -15,6 +15,9 @@
 #   bash jobs/qstage.sh dense <backbone> [teacher ...]  main experiment on dense TREC DL labels (CPU) -> out/q7-<backbone>[-teachers]
 #   bash jobs/qstage.sh drank <backbone> <backbone>  candidate-aware ranking on dense graded TREC DL labels: fusion
 #            baselines + per-query oracle vs residual LambdaRank/grade heads (CPU) -> out/q8-<a>-<b>
+#   bash jobs/qstage.sh query <backbone> [qtrain58]  query-conditioning ablation (CPU): query features (bge-base query
+#            embedding + IDF statistics; needs q_prep.sh once), then attn_anchor_dec vs its [SET] conditioned on scalars /
+#            the query embedding / a deranged query's embedding (control), 5 seeds each, tests A22-A30 -> out/q9-<backbone>[-qtrain58]
 #   bash jobs/qstage.sh report <backbone|all>     rebuild the report on Torch -> out/q4-<backbone>, published to wsfinal-results
 #   AFTER=<jobid[:jobid]> makes the job wait for those jobs to finish OK (the input checks are then skipped).
 # Resume: every stage checkpoints in work/ (encode every 1000 batches, teachers every 500, heads per arm x seed);
@@ -75,6 +78,9 @@ case $1 in
            pilot) submit qt-qwen14b-pilot 2:00:00 llm "dl21 dl22 dl23 --shuffle" ;;       # needs q0-ettin400-trecdl
            full)  submit qt-qwen14b 8:00:00 llm "dl21 dl22 dl23 calib seldev qtrain" ;;  # after the pilot passes
            *) echo "usage: qstage.sh llm pilot|full"; exit 1 ;; esac ;;
+  query) f=$(feat $2) || { echo "usage: qstage.sh query <backbone> [qtrain58]"; exit 1; }   # CPU
+         has $f $TR || [ -n "$AFTER" ] || { echo "$2: no $TR cache yet (run qcache.sh)"; exit 1; }
+         submit q9-$2$SUF 10:00:00 query $f ;;
   rank)  f=$(feat $2) || { echo "usage: qstage.sh rank <backbone> [qtrain58]"; exit 1; }
          D=$f; [ "$TR" = qtrain ] || D=$f+$TR
          [ -f $W/work/q/$D/labels_summary.json ] || [ -n "$AFTER" ] || { echo "$2: run 'qstage.sh heads $2 ${3:-}' first"; exit 1; }

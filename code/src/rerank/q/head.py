@@ -32,6 +32,12 @@ Variants
                r'_i = r_i + r_std * w . o_i (zero-initialised, so training starts at the frozen ranking), trained with
                an extra listwise softmax loss and selected on seldev MRR@10. The hurdle uses r'_i, so its calibrated
                probabilities and return counts follow the new order (a decision-aware, calibrated, candidate-aware ranker).
+- attn_anchor_dec_qs / _qe / _qx  query-conditioning ablation (Q1 / Q3 / Q2): attn_anchor_dec whose [SET] token is
+               conditioned on an explicit query input, s_q = s + W2 GELU(W1 x_q) (rank 16, W2 zero-initialised and inside
+               the L2 anchor, so training starts at attn_anchor_dec). x_q: _qs pre-retrieval scalar query statistics;
+               _qe a frozen bge-base query embedding; _qx the embedding of another query under a fixed derangement (the
+               capacity-matched control). Conditioning [SET] rather than adding a [QUERY] token: with one attention block,
+               a separate token could not change how [SET] weighs the passages (rerank.q.qfeat).
 Ranking never changes for the other variants: alpha > 0, so b_i, p_i are increasing in r_i within a pool.
 """
 
@@ -46,15 +52,18 @@ from torch.nn import functional as F
 from rerank.models.head import CandidateBlock
 
 VARIANTS = ("attn_hurdle", "attn_indep", "ffn_hurdle", "ffn_indep", "attn_hurdle_b2", "attn_hurdle_score", "attn_rank",
-            "attn_rank_rcr", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")
-INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")   # no hurdle: a := u, p_i := b_i
+            "attn_rank_rcr", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec", "attn_anchor_dec_qs", "attn_anchor_dec_qe",
+            "attn_anchor_dec_qx")
+QCOND = {"attn_anchor_dec_qs": ("scal", 6), "attn_anchor_dec_qe": ("emb", 768), "attn_anchor_dec_qx": ("emb_x", 768)}
+Q_RANK = 16
+INDEP = ("attn_indep", "ffn_indep", "attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec") + tuple(QCOND)   # no hurdle: a := u, p_i := b_i
 RCR = ("attn_rank_rcr",)        # listwise term on the head's own sigmoid probabilities (Bai et al., CIKM 2023)
-DECISION = ("attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec")  # + Choppy-style expected-F1 loss over cut positions (Bahri et al. 2020)
-SIZES = {"attn_indep_dec_xl": (512, 8, 2048), "attn_anchor_dec": (64, 2, 256)}               # (width, heads, ff width): the head-scaling ablation
+DECISION = ("attn_indep_dec", "attn_indep_dec_xl", "attn_anchor_dec") + tuple(QCOND)  # + Choppy-style expected-F1 loss over cut positions (Bahri et al. 2020)
+SIZES = {"attn_indep_dec_xl": (512, 8, 2048), "attn_anchor_dec": (64, 2, 256), **{v: (64, 2, 256) for v in QCOND}}               # (width, heads, ff width): the head-scaling ablation
 FFN = ("ffn_hurdle", "ffn_indep")                           # no candidate attention (each passage alone)
 RANKERS = ("attn_rank", "attn_rank_rcr")                    # variants that may change the order
 BLOCKS = {"attn_hurdle_b2": 2, "attn_indep_dec_xl": 2}
-ANCHOR = ("attn_anchor_dec",)                               # pool-shape inputs + L2 anchor to the Platt start
+ANCHOR = ("attn_anchor_dec",) + tuple(QCOND)                               # pool-shape inputs + L2 anchor to the Platt start
 
 
 def softplus_inv(x: float) -> float:
@@ -90,6 +99,13 @@ class QHead(nn.Module):
                                    for _ in range(BLOCKS.get(variant, 1) - 1))
         self.norm = nn.LayerNorm(width)
         self.set_vec = nn.Parameter(torch.randn(width) * 0.02)
+        self.q_key = None
+        if variant in QCOND:                                     # query-conditioned [SET], starts as plain [SET]
+            self.q_key, q_dim = QCOND[variant]
+            self.q_down = nn.Linear(q_dim, Q_RANK)
+            self.q_up = nn.Linear(Q_RANK, width)
+            nn.init.zeros_(self.q_up.weight)
+            nn.init.zeros_(self.q_up.bias)
         self.pool_out = nn.Linear(width + 1, 3)                  # [alpha_raw, beta, set_logit] from [SET] + log n
         nn.init.zeros_(self.pool_out.weight)
         self.grade_out = nn.Linear(width, 2) if grades else None # logits of d_i = P(g=1|g<2), e_i = P(g=3|g>=2)
@@ -115,8 +131,9 @@ class QHead(nn.Module):
             self.r_mean.fill_(r_mean)
             self.r_std.fill_(max(r_std, 1e-6))
 
-    def forward(self, feats: torch.Tensor, r: torch.Tensor, valid: torch.Tensor) -> dict:
-        """feats [B, N, H], r [B, N], valid [B, N] bool -> dict of pool and passage outputs."""
+    def forward(self, feats: torch.Tensor, r: torch.Tensor, valid: torch.Tensor, q: dict | None = None) -> dict:
+        """feats [B, N, H], r [B, N], valid [B, N] bool (q: {"emb"|"emb_x"|"scal": [B, D]}, query-conditioned variants
+        only) -> dict of pool and passage outputs."""
         if not bool(valid.any(1).all()):
             raise ValueError("every pool needs at least one valid candidate")
         rz = ((r - self.r_mean) / self.r_std).masked_fill(~valid, 0.0)
@@ -140,7 +157,12 @@ class QHead(nn.Module):
             w = valid.unsqueeze(-1).to(out.dtype)
             pool = (out * w).sum(1) / w.sum(1).clamp(min=1) + self.set_vec
         else:
-            x = torch.cat([x, self.set_vec.expand(x.shape[0], 1, -1)], 1)
+            setv = self.set_vec.expand(x.shape[0], -1)
+            if self.q_key is not None:
+                if q is None or self.q_key not in q:
+                    raise ValueError(f"{self.variant} needs query features {self.q_key!r} (rerank.q.qfeat)")
+                setv = setv + self.q_up(F.gelu(self.q_down(q[self.q_key].to(x.dtype))))
+            x = torch.cat([x, setv.unsqueeze(1)], 1)
             v = torch.cat([valid, valid.new_ones(valid.shape[0], 1)], 1)
             out = self.block(x, v)
             for blk in self.extra:
@@ -170,7 +192,10 @@ def start_bias(alpha0: float, beta0: float, pool_rate: float) -> torch.Tensor:
 
 def anchor_penalty(head: QHead) -> torch.Tensor:
     """Squared distance of the pool outputs from the Platt start (weights 0, bias = init)."""
-    return head.pool_out.weight.pow(2).sum() + (head.pool_out.bias - head.bias0).pow(2).sum()
+    pen = head.pool_out.weight.pow(2).sum() + (head.pool_out.bias - head.bias0).pow(2).sum()
+    if getattr(head, "q_key", None) is not None:                 # the query path pays for itself like the pool outputs
+        pen = pen + head.q_up.weight.pow(2).sum() + head.q_up.bias.pow(2).sum()
+    return pen
 
 
 def hurdle_terms(z: torch.Tensor, set_logit: torch.Tensor | None, valid: torch.Tensor) -> dict:
